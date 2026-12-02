@@ -28,6 +28,16 @@ npm run dev
 
 Open `http://localhost:5173`.
 
+## Docker Deployment (Recommended for Servers)
+```bash
+git clone <your-repo-url>
+cd mega-retail-pos
+cp .env.example .env    # update DJANGO_SECRET_KEY, DB_PASSWORD, and store details
+docker compose up -d --build
+```
+- Starts **MySQL 8.0 InnoDB** (`db`), **Django + Gunicorn** (`backend`), and **Nginx serving the React build + `/api/` proxy** (`frontend` on `POS_PORT`, default `80`).
+- Runs database migrations, `collectstatic`, and optional initial `seed_pos` automatically on boot.
+
 ## Keyboard Shortcuts
 - `F1`: Focus manual barcode input
 - `F2`: Search product by name / SKU / PLU / HSN
