@@ -191,8 +191,22 @@ def quick_add_product_variant(request):
         product_name = (data.get("product_name") or "").strip()
         hsn_code = (data.get("hsn_code") or "").strip()
         sku = (data.get("sku") or "").strip().upper()
+        client_op_id = (data.get("client_op_id") or "").strip()
         if not product_name or not hsn_code or not sku:
             raise ValueError("product_name, hsn_code, and sku are required.")
+
+        if client_op_id:
+            existing = (
+                ProductVariant.objects.select_related(
+                    "product", "product__department", "product__category"
+                )
+                .filter(sku=sku, product__name=product_name)
+                .first()
+            )
+            if existing:
+                return Response(
+                    ProductVariantSerializer(existing).data, status=status.HTTP_200_OK
+                )
 
         tax_inclusive = bool(data.get("tax_inclusive", True))
         is_apparel_slab = bool(data.get("is_apparel_slab", False))
@@ -242,16 +256,33 @@ def quick_add_product_variant(request):
                 stock_qty=opening_stock,
             )
             if opening_stock > Decimal("0"):
+                op_ref = (
+                    f"OPENING [{client_op_id}]"[:64]
+                    if client_op_id
+                    else "OPENING-STOCK"
+                )
                 StockLedger.objects.create(
                     variant=variant,
                     change_qty=opening_stock,
                     balance_after=opening_stock,
                     reason=StockLedger.REASON_PURCHASE,
-                    reference_id="OPENING-STOCK",
+                    reference_id=op_ref,
                 )
     except (KeyError, ValueError, TypeError, Department.DoesNotExist, Category.DoesNotExist) as exc:
         return Response({"detail": str(exc)}, status=status.HTTP_400_BAD_REQUEST)
     except IntegrityError as exc:
+        if client_op_id:
+            existing = (
+                ProductVariant.objects.select_related(
+                    "product", "product__department", "product__category"
+                )
+                .filter(sku=sku, product__name=product_name)
+                .first()
+            )
+            if existing:
+                return Response(
+                    ProductVariantSerializer(existing).data, status=status.HTTP_200_OK
+                )
         return Response(
             {"detail": f"Duplicate SKU, barcode, or PLU code: {exc}"},
             status=status.HTTP_409_CONFLICT,

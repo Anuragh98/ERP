@@ -1,11 +1,24 @@
 """
-Django settings for Mega-Retail POS & Billing System.
-Configured for MySQL 8.0+ (InnoDB) with optional SQLite override for offline/test runs.
+Django settings for Retail POS & Billing System.
+Configured for MySQL 8.0+ (InnoDB).
 """
 import os
 from pathlib import Path
 
 BASE_DIR = Path(__file__).resolve().parent.parent
+
+# Load root .env if present (Docker/OS environment variables still take precedence)
+_env_file = BASE_DIR.parent / ".env"
+if _env_file.exists():
+    for _raw_line in _env_file.read_text(encoding="utf-8").splitlines():
+        _line = _raw_line.strip()
+        if not _line or _line.startswith("#") or "=" not in _line:
+            continue
+        _key, _val = _line.split("=", 1)
+        _key = _key.strip()
+        _val = _val.strip().strip('"').strip("'")
+        if _key:
+            os.environ.setdefault(_key, _val)
 
 SECRET_KEY = os.environ.get(
     "DJANGO_SECRET_KEY",
@@ -62,33 +75,25 @@ TEMPLATES = [
 
 WSGI_APPLICATION = "pos_backend.wsgi.application"
 
-DB_ENGINE = os.environ.get("DB_ENGINE", "sqlite").lower()
-
-if DB_ENGINE == "sqlite":
-    DATABASES = {
-        "default": {
-            "ENGINE": "django.db.backends.sqlite3",
-            "NAME": os.environ.get("SQLITE_PATH", str(BASE_DIR / "db.sqlite3")),
-        }
+DATABASES = {
+    "default": {
+        "ENGINE": "django.db.backends.mysql",
+        "NAME": os.environ.get("DB_NAME", "ERP_BILLING"),
+        "USER": os.environ.get("DB_USER", "ERP_BILLING"),
+        "PASSWORD": os.environ.get("DB_PASSWORD", ""),
+        "HOST": os.environ.get("DB_HOST", "127.0.0.1"),
+        "PORT": os.environ.get("DB_PORT", "3306"),
+        "CONN_MAX_AGE": int(os.environ.get("DB_CONN_MAX_AGE", "60")),
+        "CONN_HEALTH_CHECKS": True,
+        "OPTIONS": {
+            "charset": "utf8mb4",
+            "init_command": (
+                "SET sql_mode='STRICT_TRANS_TABLES', "
+                "default_storage_engine=INNODB"
+            ),
+        },
     }
-else:
-    DATABASES = {
-        "default": {
-            "ENGINE": "django.db.backends.mysql",
-            "NAME": os.environ.get("DB_NAME", "mega_retail_pos"),
-            "USER": os.environ.get("DB_USER", "root"),
-            "PASSWORD": os.environ.get("DB_PASSWORD", ""),
-            "HOST": os.environ.get("DB_HOST", "127.0.0.1"),
-            "PORT": os.environ.get("DB_PORT", "3306"),
-            "OPTIONS": {
-                "charset": "utf8mb4",
-                "init_command": (
-                    "SET sql_mode='STRICT_TRANS_TABLES', "
-                    "default_storage_engine=INNODB"
-                ),
-            },
-        }
-    }
+}
 
 AUTH_PASSWORD_VALIDATORS = [
     {"NAME": "django.contrib.auth.password_validation.UserAttributeSimilarityValidator"},

@@ -1,11 +1,12 @@
 import React, { useState } from "react";
-import { Printer, Receipt, X } from "lucide-react";
+import { AlertTriangle, CheckCircle2, Clock, Printer, Receipt, X } from "lucide-react";
 
 import { usePosStore } from "../store/usePosStore";
 import { posApi } from "../utils/api";
 
 export const Receipt80mm: React.FC = () => {
-  const { lastCompletedInvoice, setActiveModal, showToast } = usePosStore();
+  const { lastCompletedInvoice, setActiveModal, showToast, retryFailedInvoice } =
+    usePosStore();
   const [escposInfo, setEscposInfo] = useState<string | null>(null);
 
   if (!lastCompletedInvoice) return null;
@@ -49,6 +50,42 @@ export const Receipt80mm: React.FC = () => {
             <X className="h-5 w-5" />
           </button>
         </div>
+
+        {inv.is_offline_queued ? (
+          inv.sync_status === "FAILED" ? (
+            <div className="mt-2 flex items-center justify-between gap-2 rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-800">
+              <span className="flex items-center gap-1.5">
+                <AlertTriangle className="h-4 w-4 shrink-0 text-rose-600" />
+                <span>
+                  DB sync failed: {inv.sync_error || "Check stock or network"}
+                </span>
+              </span>
+              {inv.client_offline_id && (
+                <button
+                  type="button"
+                  onClick={() => void retryFailedInvoice(inv.client_offline_id!)}
+                  className="shrink-0 rounded bg-rose-600 px-2 py-1 text-[11px] font-bold text-white hover:bg-rose-700"
+                >
+                  Retry
+                </button>
+              )}
+            </div>
+          ) : (
+            <div className="mt-2 flex items-center gap-1.5 rounded-lg border border-sky-200 bg-sky-50 px-3 py-1.5 text-xs font-medium text-sky-800">
+              <Clock className="h-3.5 w-3.5 shrink-0 text-sky-600" />
+              <span>
+                {inv.sync_status === "SYNCING"
+                  ? "Saving to MySQL in background..."
+                  : "Queued safely — will sync to MySQL automatically."}
+              </span>
+            </div>
+          )
+        ) : (
+          <div className="mt-2 flex items-center gap-1.5 rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-1.5 text-xs font-medium text-emerald-800">
+            <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-emerald-600" />
+            <span>Committed to MySQL ({inv.invoice_number})</span>
+          </div>
+        )}
 
         <div className="mt-3 flex-1 overflow-y-auto rounded-lg bg-slate-100 p-3">
           <div

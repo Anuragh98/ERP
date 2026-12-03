@@ -1,34 +1,58 @@
-import React, { useEffect, useState } from "react";
-import { FileText, PackagePlus, Printer, X } from "lucide-react";
+import React, { useEffect, useMemo, useState } from "react";
+import {
+  AlertTriangle,
+  Clock,
+  FileText,
+  PackagePlus,
+  Printer,
+  RefreshCw,
+  X,
+} from "lucide-react";
 
 import { usePosStore } from "../store/usePosStore";
-import type { InvoiceDTO, StockLedgerDTO } from "../types/pos";
+import type { InvoiceDTO } from "../types/pos";
 import { posApi } from "../utils/api";
 
 export const PastBillsModal: React.FC = () => {
-  const { setActiveModal, setLastCompletedInvoice, showToast } = usePosStore();
-  const [invoices, setInvoices] = useState<InvoiceDTO[]>([]);
-  const [loading, setLoading] = useState(true);
+  const {
+    setActiveModal,
+    setLastCompletedInvoice,
+    showToast,
+    offlineQueue,
+    recentInvoices,
+    refreshRecentInvoices,
+    retryFailedInvoice,
+  } = usePosStore();
+  const [serverInvoices, setServerInvoices] = useState<InvoiceDTO[]>(recentInvoices);
+  const [refreshing, setRefreshing] = useState(false);
   const [q, setQ] = useState("");
   const [dateFilter, setDateFilter] = useState("");
   const [statusFilter, setStatusFilter] = useState("");
 
+  useEffect(() => {
+    if (!q.trim() && !dateFilter && !statusFilter) {
+      setServerInvoices(recentInvoices);
+    }
+  }, [recentInvoices, q, dateFilter, statusFilter]);
+
   const fetchInvoices = async () => {
-    setLoading(true);
+    setRefreshing(true);
     try {
-      const data = await posApi.listInvoices({
+      const data = await refreshRecentInvoices({
         q: q.trim() || undefined,
         date: dateFilter || undefined,
         status: statusFilter || undefined,
       });
-      setInvoices(data);
+      setServerInvoices(data);
     } catch (err) {
-      showToast(
-        "error",
-        err instanceof Error ? err.message : "Failed to load past invoices"
-      );
+      if (serverInvoices.length === 0 && offlineQueue.length === 0) {
+        showToast(
+          "error",
+          err instanceof Error ? err.message : "Failed to load past invoices"
+        );
+      }
     } finally {
-      setLoading(false);
+      setRefreshing(false);
     }
   };
 
@@ -41,6 +65,41 @@ export const PastBillsModal: React.FC = () => {
     void fetchInvoices();
   };
 
+  const invoices = useMemo(() => {
+    const cleanQ = q.trim().toLowerCase();
+    const queuedMatches = [...offlineQueue]
+      .reverse()
+      .map((entry) => ({
+        ...entry.preview_invoice,
+        sync_status: entry.sync_status ?? "PENDING",
+        sync_error: entry.last_error,
+        is_offline_queued: true,
+      }))
+      .filter((inv) => {
+        if (statusFilter && inv.status !== statusFilter) return false;
+        if (dateFilter && !inv.created_at.slice(0, 10).startsWith(dateFilter)) {
+          return false;
+        }
+        if (cleanQ) {
+          const hay = `${inv.invoice_number} ${inv.customer_name} ${inv.customer_phone}`.toLowerCase();
+          if (!hay.includes(cleanQ)) return false;
+        }
+        return true;
+      });
+
+    const queuedIds = new Set(
+      queuedMatches
+        .map((inv) => inv.client_offline_id)
+        .filter((id): id is string => Boolean(id))
+    );
+
+    const serverFiltered = serverInvoices.filter(
+      (inv) =>
+        !inv.client_offline_id || !queuedIds.has(inv.client_offline_id)
+    );
+    return [...queuedMatches, ...serverFiltered];
+  }, [offlineQueue, serverInvoices, q, dateFilter, statusFilter]);
+
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4 backdrop-blur-sm">
       <div className="flex max-h-[90vh] w-full max-w-4xl flex-col rounded-2xl border border-slate-200 bg-white p-5 shadow-2xl">
@@ -50,6 +109,12 @@ export const PastBillsModal: React.FC = () => {
             <h2 className="text-base font-bold text-slate-900">
               Past Bills &amp; Invoice History
             </h2>
+            {refreshing && (
+              <span className="inline-flex items-center gap-1 rounded-full bg-slate-100 px-2 py-0.5 text-[11px] font-medium text-slate-600">
+                <RefreshCw className="h-3 w-3 animate-spin" />
+                Refreshing...
+              </span>
+            )}
           </div>
           <button
             type="button"
@@ -93,7 +158,7 @@ export const PastBillsModal: React.FC = () => {
         </form>
 
         <div className="mt-3 flex-1 overflow-auto rounded-xl border border-slate-200">
-          {loading ? (
+          {refreshing && invoices.length === 0 ? (
             <div className="py-12 text-center text-sm text-slate-500">
               Loading past invoices...
             </div>
@@ -119,6 +184,41 @@ export const PastBillsModal: React.FC = () => {
                   <tr key={inv.id} className="hover:bg-slate-50">
                     <td className="px-3 py-2.5 font-mono font-bold text-amber-700">
                       {inv.invoice_number}
+                      {inv.is_offline_queued && (
+                        <div className="mt-1 flex flex-wrap items-center gap-1.5">
+                          {inv.sync_status === "FAILED" ? (
+                            <>
+                              <span className="inline-flex items-center gap-1 rounded bg-rose-50 px-1.5 py-0.5 text-[10px] font-bold text-rose-700 ring-1 ring-rose-200">
+                                <AlertTriangle className="h-3 w-3" />
+                                Sync Failed
+                              </span>
+                              {inv.client_offline_id && (
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    void retryFailedInvoice(inv.client_offline_id!)
+                                  }
+                                  className="rounded bg-rose-600 px-1.5 py-0.5 text-[10px] font-bold text-white hover:bg-rose-700"
+                                >
+                                  Retry
+                                </button>
+                              )}
+                            </>
+                          ) : (
+                            <span className="inline-flex items-center gap-1 rounded bg-sky-50 px-1.5 py-0.5 text-[10px] font-bold text-sky-700 ring-1 ring-sky-200">
+                              <Clock className="h-3 w-3" />
+                              {inv.sync_status === "SYNCING"
+                                ? "Syncing to DB..."
+                                : "Queued for DB"}
+                            </span>
+                          )}
+                        </div>
+                      )}
+                      {inv.sync_error && inv.sync_status === "FAILED" && (
+                        <div className="mt-0.5 max-w-[220px] truncate text-[10px] font-normal text-rose-600" title={inv.sync_error}>
+                          {inv.sync_error}
+                        </div>
+                      )}
                       {inv.issued_credit_notes &&
                         inv.issued_credit_notes.length > 0 && (
                           <div className="mt-0.5 text-[10px] text-emerald-700">
@@ -191,8 +291,18 @@ export const PastBillsModal: React.FC = () => {
 };
 
 export const StockInwardModal: React.FC = () => {
-  const { catalogVariants, setActiveModal, syncCatalogNow, showToast } =
-    usePosStore();
+  const {
+    catalogVariants,
+    catalogQueue,
+    stockLedger,
+    setActiveModal,
+    showToast,
+    queueStockAdjustment,
+    queueNewProduct,
+    queuePriceUpdate,
+    refreshStockLedger,
+    retryFailedCatalogOp,
+  } = usePosStore();
   const [tab, setTab] = useState<"STOCK" | "EDIT_PRICE" | "NEW_PRODUCT">("STOCK");
   const [search, setSearch] = useState("");
   const [selectedId, setSelectedId] = useState<number>(
@@ -202,12 +312,25 @@ export const StockInwardModal: React.FC = () => {
   const [reason, setReason] = useState<"PURCHASE" | "ADJUSTMENT">("PURCHASE");
   const [referenceId, setReferenceId] = useState("GRN-INWARD");
   const [submitting, setSubmitting] = useState(false);
-  const [ledger, setLedger] = useState<StockLedgerDTO[]>([]);
 
   const [departments, setDepartments] = useState<
     Array<{ id: number; name: string; code: string }>
-  >([]);
-  const [newDeptId, setNewDeptId] = useState<number>(0);
+  >(() => {
+    const seen = new Map<number, { id: number; name: string; code: string }>();
+    for (const v of catalogVariants) {
+      if (v.department_id > 0 && !seen.has(v.department_id)) {
+        seen.set(v.department_id, {
+          id: v.department_id,
+          name: v.department_name,
+          code: v.department_code,
+        });
+      }
+    }
+    return Array.from(seen.values());
+  });
+  const [newDeptId, setNewDeptId] = useState<number>(
+    () => catalogVariants.find((v) => v.department_id > 0)?.department_id ?? 0
+  );
   const [newCategoryName, setNewCategoryName] = useState("General");
   const [newProductName, setNewProductName] = useState("");
   const [newHsn, setNewHsn] = useState("6205");
@@ -271,24 +394,15 @@ export const StockInwardModal: React.FC = () => {
     selectedVariant?.gst_rate,
   ]);
 
-  const loadLedger = async () => {
-    try {
-      const entries = await posApi.getStockLedger();
-      setLedger(entries);
-    } catch {
-      // ignore offline
-    }
-  };
-
   useEffect(() => {
-    void loadLedger();
+    void refreshStockLedger().catch(() => {});
     void (async () => {
       try {
         const depts = await posApi.getDepartments();
         setDepartments(depts);
-        if (depts.length > 0) setNewDeptId(depts[0].id);
+        if (depts.length > 0 && !newDeptId) setNewDeptId(depts[0].id);
       } catch {
-        // ignore offline
+        // ignore offline; cached departments from catalogVariants remain available
       }
     })();
   }, []);
@@ -311,8 +425,11 @@ export const StockInwardModal: React.FC = () => {
     setPendingConfirm(null);
     setSubmitting(true);
     try {
-      const created = await posApi.quickAddProduct({
+      const dept = departments.find((d) => d.id === newDeptId);
+      const created = await queueNewProduct({
         department_id: newDeptId,
+        departmentName: dept?.name || "General",
+        departmentCode: dept?.code || "GEN",
         category_name: newCategoryName.trim() || "General",
         product_name: newProductName.trim(),
         hsn_code: newHsn.trim(),
@@ -332,10 +449,8 @@ export const StockInwardModal: React.FC = () => {
       });
       showToast(
         "success",
-        `Added ${created.product_name} [${created.sku}] (Barcode: ${created.barcode})`
+        `Added ${created.product_name} [${created.sku}] — syncing to DB in background.`
       );
-      await syncCatalogNow();
-      await loadLedger();
       setSelectedId(created.id);
       setNewProductName("");
       setNewSku("");
@@ -371,18 +486,16 @@ export const StockInwardModal: React.FC = () => {
     setPendingConfirm(null);
     setSubmitting(true);
     try {
-      const entry = await posApi.adjustStock({
-        variant_id: selectedVariant.id,
-        delta_qty: qty,
+      const entry = await queueStockAdjustment({
+        variant: selectedVariant,
+        deltaQty: qty,
         reason,
-        reference_id: referenceId.trim() || "MANUAL-INWARD",
+        referenceId: referenceId.trim() || "MANUAL-INWARD",
       });
       showToast(
         "success",
-        `Updated ${entry.sku} (${qty > 0 ? `+${qty}` : qty}) -> Balance: ${entry.balance_after}`
+        `Updated ${entry.sku} (${qty > 0 ? `+${qty}` : qty}) -> Balance: ${entry.balance_after} (syncing to DB)`
       );
-      await syncCatalogNow();
-      await loadLedger();
     } catch (err) {
       showToast(
         "error",
@@ -430,7 +543,8 @@ export const StockInwardModal: React.FC = () => {
     setPendingConfirm(null);
     setSubmitting(true);
     try {
-      const updated = await posApi.updateVariantPrice(selectedVariant.id, {
+      await queuePriceUpdate({
+        variant: selectedVariant,
         mrp: payload.mrp,
         selling_price: payload.sellingPrice,
         cost_price: payload.costPrice,
@@ -438,11 +552,10 @@ export const StockInwardModal: React.FC = () => {
       });
       showToast(
         "success",
-        `Updated price for ${updated.sku} -> Selling Price ₹${Number(
-          updated.selling_price
-        ).toFixed(2)}`
+        `Updated price for ${selectedVariant.sku} -> ₹${payload.sellingPrice.toFixed(
+          2
+        )} (syncing to DB)`
       );
-      await syncCatalogNow();
     } catch (err) {
       showToast(
         "error",
@@ -508,6 +621,46 @@ export const StockInwardModal: React.FC = () => {
             <X className="h-5 w-5" />
           </button>
         </div>
+
+        {catalogQueue.length > 0 && (
+          <div className="mt-2 space-y-1.5">
+            {catalogQueue.map((op) => (
+              <div
+                key={op.client_op_id}
+                className={`flex flex-wrap items-center justify-between gap-2 rounded-lg border px-3 py-1.5 text-xs ${
+                  op.sync_status === "FAILED"
+                    ? "border-rose-200 bg-rose-50 text-rose-800"
+                    : "border-sky-200 bg-sky-50 text-sky-800"
+                }`}
+              >
+                <span className="flex items-center gap-1.5 font-medium">
+                  {op.sync_status === "FAILED" ? (
+                    <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-rose-600" />
+                  ) : (
+                    <Clock className="h-3.5 w-3.5 shrink-0 text-sky-600" />
+                  )}
+                  <span>
+                    {op.label} —{" "}
+                    {op.sync_status === "FAILED"
+                      ? `Failed: ${op.last_error || "Check values"}`
+                      : op.sync_status === "SYNCING"
+                      ? "Syncing to MySQL..."
+                      : "Queued for MySQL"}
+                  </span>
+                </span>
+                {op.sync_status === "FAILED" && (
+                  <button
+                    type="button"
+                    onClick={() => void retryFailedCatalogOp(op.client_op_id)}
+                    className="rounded bg-rose-600 px-2 py-0.5 text-[11px] font-bold text-white hover:bg-rose-700"
+                  >
+                    Retry
+                  </button>
+                )}
+              </div>
+            ))}
+          </div>
+        )}
 
         {tab === "EDIT_PRICE" ? (
           <form
@@ -972,7 +1125,7 @@ export const StockInwardModal: React.FC = () => {
                 </div>
 
                 <div className="flex items-center justify-between pt-1">
-                  {selectedVariant ? (
+                  {selectedVariant && selectedVariant.id > 0 ? (
                     <a
                       href={`/api/catalog/variants/${selectedVariant.id}/label/?format=png`}
                       target="_blank"
@@ -981,6 +1134,10 @@ export const StockInwardModal: React.FC = () => {
                     >
                       Download Barcode Label (PNG)
                     </a>
+                  ) : selectedVariant ? (
+                    <span className="text-[11px] font-medium text-sky-700">
+                      Label ready once DB sync assigns ID
+                    </span>
                   ) : (
                     <span />
                   )}
@@ -1043,7 +1200,7 @@ export const StockInwardModal: React.FC = () => {
                 Stock Ledger History (Latest 200)
               </div>
               <div className="flex-1 overflow-auto bg-white">
-                {ledger.length === 0 ? (
+                {stockLedger.length === 0 ? (
                   <div className="py-12 text-center text-xs text-slate-500">
                     No stock movements recorded yet. Complete a sale or add inward
                     stock.
@@ -1059,8 +1216,8 @@ export const StockInwardModal: React.FC = () => {
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-slate-200">
-                      {ledger.map((row) => (
-                        <tr key={row.id}>
+                      {stockLedger.map((row) => (
+                        <tr key={row.client_op_id || row.id}>
                           <td className="px-2.5 py-2">
                             <div className="font-semibold text-slate-900">
                               {row.product_name}
@@ -1068,6 +1225,34 @@ export const StockInwardModal: React.FC = () => {
                             <div className="font-mono text-[10px] text-slate-500">
                               {row.sku} • {row.reference_id}
                             </div>
+                            {row.sync_status && (
+                              <div className="mt-0.5 flex items-center gap-1.5">
+                                {row.sync_status === "FAILED" ? (
+                                  <>
+                                    <span className="rounded bg-rose-50 px-1.5 py-0.5 text-[9px] font-bold text-rose-700 ring-1 ring-rose-200">
+                                      Sync Failed
+                                    </span>
+                                    {row.client_op_id && (
+                                      <button
+                                        type="button"
+                                        onClick={() =>
+                                          void retryFailedCatalogOp(row.client_op_id!)
+                                        }
+                                        className="rounded bg-rose-600 px-1.5 py-0.5 text-[9px] font-bold text-white"
+                                      >
+                                        Retry
+                                      </button>
+                                    )}
+                                  </>
+                                ) : (
+                                  <span className="rounded bg-sky-50 px-1.5 py-0.5 text-[9px] font-bold text-sky-700 ring-1 ring-sky-200">
+                                    {row.sync_status === "SYNCING"
+                                      ? "Syncing to DB..."
+                                      : "Queued for DB"}
+                                  </span>
+                                )}
+                              </div>
+                            )}
                           </td>
                           <td className="px-2.5 py-2">
                             <span className="rounded bg-slate-100 px-1.5 py-0.5 font-mono text-[10px] text-slate-700 ring-1 ring-slate-200">

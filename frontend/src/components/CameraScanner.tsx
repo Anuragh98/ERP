@@ -1,13 +1,14 @@
 import React, { useEffect, useRef, useState } from "react";
 import { BrowserMultiFormatReader, type IScannerControls } from "@zxing/browser";
-import { Camera, RefreshCw, Volume2, X } from "lucide-react";
+import { Camera, ImagePlus, RefreshCw, Volume2, X } from "lucide-react";
 
 import { usePosStore } from "../store/usePosStore";
-import { playSuccessBeep, unlockAudio } from "../utils/audioFeedback";
+import { playErrorBuzz, playSuccessBeep, unlockAudio } from "../utils/audioFeedback";
 
 export const CameraScanner: React.FC = () => {
-  const { setActiveModal, scanCode } = usePosStore();
+  const { setActiveModal, scanCode, showToast } = usePosStore();
   const videoRef = useRef<HTMLVideoElement | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
   const controlsRef = useRef<IScannerControls | null>(null);
   const lastScanRef = useRef<{ code: string; at: number }>({ code: "", at: 0 });
   const [error, setError] = useState<string | null>(null);
@@ -30,6 +31,16 @@ export const CameraScanner: React.FC = () => {
       setError(null);
       controlsRef.current?.stop();
       controlsRef.current = null;
+
+      if (
+        typeof window !== "undefined" &&
+        (!window.isSecureContext || !navigator.mediaDevices?.getUserMedia)
+      ) {
+        setError(
+          `Live camera requires HTTPS (or localhost). Current URL (${window.location.origin}) is HTTP — open via https://${window.location.host} or use "Scan Photo" below.`
+        );
+        return;
+      }
 
       try {
         if (!videoRef.current) return;
@@ -101,6 +112,27 @@ export const CameraScanner: React.FC = () => {
     setFacingMode((prev) => (prev === "environment" ? "user" : "environment"));
   };
 
+  const handlePhotoScan = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = "";
+    if (!file) return;
+    unlockAudio();
+
+    const objectUrl = URL.createObjectURL(file);
+    try {
+      const reader = new BrowserMultiFormatReader();
+      const result = await reader.decodeFromImageUrl(objectUrl);
+      const code = result.getText().trim();
+      setLastDetected(code);
+      await scanCode(code, { loud: true });
+    } catch {
+      playErrorBuzz();
+      showToast("error", "Could not detect a barcode/QR in that photo.");
+    } finally {
+      URL.revokeObjectURL(objectUrl);
+    }
+  };
+
   return (
     <aside
       className="flex w-full shrink-0 flex-col justify-between gap-2.5 rounded-xl border border-slate-200 bg-white p-3 shadow-sm lg:w-80 xl:w-[340px]"
@@ -170,8 +202,16 @@ export const CameraScanner: React.FC = () => {
 
         <div className="overflow-hidden rounded-xl border border-slate-200 bg-black">
           {error ? (
-            <div className="bg-rose-50 p-4 text-center text-xs text-rose-700">
-              {error}
+            <div className="space-y-3 bg-rose-50 p-4 text-center text-xs text-rose-800">
+              <p>{error}</p>
+              <button
+                type="button"
+                onClick={() => fileInputRef.current?.click()}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-amber-600 px-3 py-2 text-xs font-bold text-white hover:bg-amber-700"
+              >
+                <ImagePlus className="h-4 w-4" />
+                Scan Photo / Camera Shot
+              </button>
             </div>
           ) : (
             <div className="relative">
@@ -187,21 +227,41 @@ export const CameraScanner: React.FC = () => {
             </div>
           )}
         </div>
+
+        <input
+          ref={fileInputRef}
+          type="file"
+          accept="image/*"
+          capture="environment"
+          onChange={(e) => void handlePhotoScan(e)}
+          className="hidden"
+        />
       </div>
 
-      <div className="flex items-center justify-between border-t border-slate-200 pt-2 text-[11px] text-slate-500">
-        <span className="truncate pr-2">
+      <div className="flex items-center justify-between gap-2 border-t border-slate-200 pt-2 text-[11px] text-slate-500">
+        <span className="truncate">
           {lastDetected
             ? `Scanned: ${lastDetected}`
             : "Align barcode / QR inside frame"}
         </span>
-        <button
-          type="button"
-          onClick={() => setActiveModal(null)}
-          className="shrink-0 rounded-lg border border-slate-300 bg-slate-100 px-2.5 py-1 font-semibold text-slate-800 hover:bg-slate-200"
-        >
-          Close (F3)
-        </button>
+        <div className="flex shrink-0 items-center gap-1.5">
+          <button
+            type="button"
+            onClick={() => fileInputRef.current?.click()}
+            className="flex items-center gap-1 rounded-lg border border-slate-300 bg-white px-2 py-1 font-semibold text-slate-700 hover:bg-slate-50"
+            title="Capture photo or upload barcode image (works over HTTP too)"
+          >
+            <ImagePlus className="h-3.5 w-3.5 text-amber-600" />
+            Photo
+          </button>
+          <button
+            type="button"
+            onClick={() => setActiveModal(null)}
+            className="rounded-lg border border-slate-300 bg-slate-100 px-2.5 py-1 font-semibold text-slate-800 hover:bg-slate-200"
+          >
+            Close (F3)
+          </button>
+        </div>
       </div>
     </aside>
   );

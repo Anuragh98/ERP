@@ -12,8 +12,9 @@ python -m venv .venv
 pip install -r requirements.txt
 ```
 
-SQLite is configured as the default for local zero-config testing (to switch to MySQL 8.0 InnoDB, set `$env:DB_ENGINE = "mysql"`, `DB_NAME`, `DB_USER`, `DB_PASSWORD`):
+MySQL 8.0 InnoDB (`ERP_BILLING` database and `ERP_BILLING` user) is required:
 ```powershell
+$env:DB_PASSWORD = "your_erp_billing_password"
 python manage.py migrate
 python manage.py seed_pos
 python manage.py runserver 8000
@@ -35,7 +36,8 @@ cd mega-retail-pos
 cp .env.example .env    # update DJANGO_SECRET_KEY, DB_PASSWORD, and store details
 docker compose up -d --build
 ```
-- Starts **MySQL 8.0 InnoDB** (`db`), **Django + Gunicorn** (`backend`), and **Nginx serving the React build + `/api/` proxy** (`frontend` on `POS_PORT`, default `80`).
+- Starts **MySQL 8.0 InnoDB** (`db`), **Django + Gunicorn** (`backend`), and **Nginx serving the React build + `/api/` proxy** (`frontend` on `POS_PORT` `80` and HTTPS `POS_HTTPS_PORT` `443`).
+- For live phone/webcam scanning (`F3`) and USB/Serial scale (`Scale`) on a deployed server, open **`https://<your-server-ip>`** (browser requires HTTPS for live `getUserMedia` camera access). Over plain `http://`, use the **Photo** button inside the scanner to capture a barcode shot.
 - Runs database migrations, `collectstatic`, and optional initial `seed_pos` automatically on boot.
 
 ## Keyboard Shortcuts

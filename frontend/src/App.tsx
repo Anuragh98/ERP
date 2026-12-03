@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from "react";
 import {
+  Activity,
   BarChart3,
   Barcode,
   Camera,
@@ -10,8 +11,10 @@ import {
   Scale,
   Search,
   Wifi,
+  X,
 } from "lucide-react";
 
+import { AnalyticsModal } from "./components/AnalyticsModal";
 import { BillingGrid } from "./components/BillingGrid";
 import { CameraScanner } from "./components/CameraScanner";
 import {
@@ -38,7 +41,9 @@ export function App() {
     catalogVariants,
     isOnline,
     isSyncing,
+    isSyncingQueue,
     offlineQueueCount,
+    failedQueueCount,
     lastLookupMs,
     cartItems,
     selectedIndex,
@@ -50,8 +55,10 @@ export function App() {
     liveScaleWeightKg,
     initStore,
     syncCatalogNow,
+    syncCatalogQueue,
     syncOfflineQueue,
     scanCode,
+    clearToast,
     setActiveModal,
     setSelectedIndex,
     adjustSelectedQuantity,
@@ -67,11 +74,37 @@ export function App() {
   useEffect(() => {
     void initStore();
     const onOnline = () => {
-      void syncOfflineQueue();
+      void (async () => {
+        await syncCatalogQueue(true);
+        await syncOfflineQueue(true);
+      })();
     };
     window.addEventListener("online", onOnline);
     return () => window.removeEventListener("online", onOnline);
-  }, [initStore, syncOfflineQueue]);
+  }, [initStore, syncCatalogQueue, syncOfflineQueue]);
+
+  // Automatic background queue flush every 8s while queued items exist
+  useEffect(() => {
+    if (offlineQueueCount === 0) return;
+    const timer = window.setInterval(() => {
+      void (async () => {
+        await syncCatalogQueue();
+        await syncOfflineQueue();
+      })();
+    }, 8000);
+    return () => window.clearInterval(timer);
+  }, [offlineQueueCount, syncCatalogQueue, syncOfflineQueue]);
+
+  // Warn before closing tab if any bills have not yet committed to MySQL
+  useEffect(() => {
+    if (offlineQueueCount === 0) return;
+    const onBeforeUnload = (e: BeforeUnloadEvent) => {
+      e.preventDefault();
+      e.returnValue = "";
+    };
+    window.addEventListener("beforeunload", onBeforeUnload);
+    return () => window.removeEventListener("beforeunload", onBeforeUnload);
+  }, [offlineQueueCount]);
 
   // Global HID Barcode Scanner (<35ms burst listener)
   useBarcodeScanner({
@@ -310,16 +343,30 @@ export function App() {
 
           <button
             type="button"
+            onClick={() => setActiveModal("ANALYTICS")}
+            className="flex items-center gap-1.5 rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+          >
+            <Activity className="h-4 w-4 text-indigo-600" />
+            Analytics
+          </button>
+
+          <button
+            type="button"
             onClick={() => {
-              void syncCatalogNow();
-              void syncOfflineQueue();
+              void (async () => {
+                await syncCatalogQueue(true);
+                await syncOfflineQueue(true);
+                await syncCatalogNow();
+              })();
             }}
             className={`flex items-center gap-1.5 rounded-xl border px-3 py-2 text-xs font-semibold ${
-              isOnline
+              failedQueueCount > 0
+                ? "border-rose-300 bg-rose-50 text-rose-700"
+                : isOnline
                 ? "border-emerald-200 bg-emerald-50 text-emerald-700"
                 : "border-amber-300 bg-amber-50 text-amber-800"
             }`}
-            title="Sync catalog & queued offline bills"
+            title="Sync catalog & queued bills to MySQL"
           >
             {isOnline ? (
               <Wifi className="h-3.5 w-3.5" />
@@ -327,13 +374,21 @@ export function App() {
               <CloudOff className="h-3.5 w-3.5" />
             )}
             <span>{isOnline ? "Online" : "Offline"}</span>
-            {offlineQueueCount > 0 && (
+            {offlineQueueCount > failedQueueCount && (
               <span className="rounded-full bg-amber-500 px-1.5 py-0.5 font-mono text-[10px] font-bold text-white">
-                {offlineQueueCount} queued
+                {offlineQueueCount - failedQueueCount}{" "}
+                {isSyncingQueue ? "syncing" : "queued"}
+              </span>
+            )}
+            {failedQueueCount > 0 && (
+              <span className="rounded-full bg-rose-600 px-1.5 py-0.5 font-mono text-[10px] font-bold text-white">
+                {failedQueueCount} failed
               </span>
             )}
             <RefreshCw
-              className={`h-3.5 w-3.5 ${isSyncing ? "animate-spin" : ""}`}
+              className={`h-3.5 w-3.5 ${
+                isSyncing || isSyncingQueue ? "animate-spin" : ""
+              }`}
             />
           </button>
         </div>
@@ -342,15 +397,24 @@ export function App() {
       {/* Toast Notification Bar */}
       {toast && (
         <div
-          className={`px-4 py-1.5 text-xs font-semibold ${
+          className={`flex items-center justify-between gap-3 px-4 py-1.5 text-xs font-semibold ${
             toast.type === "error"
-              ? "bg-rose-50 text-rose-700 border-b border-rose-200"
+              ? "border-b border-rose-200 bg-rose-50 text-rose-700"
               : toast.type === "info"
-              ? "bg-sky-50 text-sky-700 border-b border-sky-200"
-              : "bg-emerald-50 text-emerald-700 border-b border-emerald-200"
+              ? "border-b border-sky-200 bg-sky-50 text-sky-700"
+              : "border-b border-emerald-200 bg-emerald-50 text-emerald-700"
           }`}
         >
-          {toast.text}
+          <span>{toast.text}</span>
+          <button
+            type="button"
+            onClick={clearToast}
+            className="rounded p-0.5 opacity-70 transition hover:bg-black/5 hover:opacity-100"
+            title="Dismiss notification"
+            aria-label="Close notification"
+          >
+            <X className="h-3.5 w-3.5" />
+          </button>
         </div>
       )}
 
@@ -389,6 +453,7 @@ export function App() {
       {activeModal === "PAYMENT" && <PaymentModal />}
       {activeModal === "RECEIPT" && <Receipt80mm />}
       {activeModal === "REPORTS" && <ReportsModal />}
+      {activeModal === "ANALYTICS" && <AnalyticsModal />}
       {activeModal === "HISTORY" && <PastBillsModal />}
       {activeModal === "INVENTORY" && <StockInwardModal />}
       {pendingWeightPrompt && <WeightPromptModal />}

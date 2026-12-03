@@ -607,17 +607,26 @@ export const ReturnLookupModal: React.FC = () => {
 export const ReportsModal: React.FC = () => {
   const { setActiveModal } = usePosStore();
   const [selectedDate, setSelectedDate] = useState<string>(() =>
-    new Date().toISOString().slice(0, 10)
+    new Date().toLocaleDateString("en-CA")
   );
   const [summary, setSummary] = useState<DailyReportSummary | null>(null);
   const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
     void (async () => {
       setLoading(true);
+      setError(null);
       try {
         const res = await posApi.getDailySummary(selectedDate);
         setSummary(res);
+      } catch (err) {
+        setSummary(null);
+        setError(
+          err instanceof Error
+            ? err.message
+            : "Unable to load GST report (check backend server)."
+        );
       } finally {
         setLoading(false);
       }
@@ -665,13 +674,17 @@ export const ReportsModal: React.FC = () => {
           </div>
         </div>
 
-        {loading || !summary ? (
+        {loading ? (
           <div className="py-10 text-center text-sm text-slate-500">
             Loading GST &amp; counter report...
           </div>
+        ) : error || !summary ? (
+          <div className="rounded-xl border border-rose-200 bg-rose-50 px-4 py-6 text-center text-xs text-rose-700">
+            {error || "No report data available."}
+          </div>
         ) : (
-          <div className="space-y-4">
-            <div className="grid grid-cols-4 gap-3">
+          <div className="max-h-[70vh] space-y-4 overflow-y-auto pr-1">
+            <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
               <div className="rounded-xl border border-slate-200 bg-slate-50 p-3">
                 <div className="text-[11px] uppercase text-slate-500">Bills</div>
                 <div className="font-mono text-2xl font-bold text-slate-900">
@@ -688,10 +701,22 @@ export const ReportsModal: React.FC = () => {
               </div>
               <div className="rounded-xl border border-slate-200 bg-slate-50 p-3">
                 <div className="text-[11px] uppercase text-slate-500">
-                  CGST + SGST
+                  Total GST (CGST+SGST{summary.total_igst > 0 ? "+IGST" : ""})
                 </div>
                 <div className="font-mono text-lg font-bold text-sky-700">
-                  ₹{(summary.total_cgst + summary.total_sgst).toFixed(2)}
+                  ₹
+                  {(
+                    summary.total_cgst +
+                    summary.total_sgst +
+                    summary.total_igst
+                  ).toFixed(2)}
+                </div>
+                <div className="font-mono text-[10px] text-slate-500">
+                  C: ₹{summary.total_cgst.toFixed(2)} | S: ₹
+                  {summary.total_sgst.toFixed(2)}
+                  {summary.total_igst > 0
+                    ? ` | I: ₹${summary.total_igst.toFixed(2)}`
+                    : ""}
                 </div>
               </div>
               <div className="rounded-xl border border-slate-200 bg-slate-50 p-3">
@@ -704,7 +729,7 @@ export const ReportsModal: React.FC = () => {
               </div>
             </div>
 
-            <div className="grid grid-cols-2 gap-4">
+            <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
               <div className="rounded-xl border border-slate-200 bg-slate-50 p-3">
                 <h3 className="mb-2 text-xs font-bold uppercase text-slate-500">
                   Payment Modes
@@ -751,6 +776,64 @@ export const ReportsModal: React.FC = () => {
                   ))
                 )}
               </div>
+            </div>
+
+            <div className="rounded-xl border border-slate-200 bg-slate-50 p-3">
+              <h3 className="mb-2 text-xs font-bold uppercase text-slate-500">
+                HSN &amp; GST Slab Breakdown
+              </h3>
+              {summary.hsn_summary.length === 0 ? (
+                <div className="text-xs text-slate-400">
+                  No HSN GST entries on {selectedDate}.
+                </div>
+              ) : (
+                <div className="overflow-x-auto rounded-lg border border-slate-200 bg-white">
+                  <table className="w-full border-collapse text-left text-xs">
+                    <thead className="bg-slate-50 text-[10px] uppercase text-slate-500">
+                      <tr className="border-b border-slate-200">
+                        <th className="px-2.5 py-2">HSN</th>
+                        <th className="px-2.5 py-2 text-right">GST %</th>
+                        <th className="px-2.5 py-2 text-right">Qty</th>
+                        <th className="px-2.5 py-2 text-right">Taxable (₹)</th>
+                        <th className="px-2.5 py-2 text-right">CGST (₹)</th>
+                        <th className="px-2.5 py-2 text-right">SGST (₹)</th>
+                        <th className="px-2.5 py-2 text-right">IGST (₹)</th>
+                        <th className="px-2.5 py-2 text-right">Total (₹)</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-200">
+                      {summary.hsn_summary.map((row, idx) => (
+                        <tr key={`${row.hsn_code}-${row.gst_rate}-${idx}`}>
+                          <td className="px-2.5 py-1.5 font-mono font-semibold text-slate-800">
+                            {row.hsn_code}
+                          </td>
+                          <td className="px-2.5 py-1.5 text-right font-mono text-sky-700">
+                            {row.gst_rate}%
+                          </td>
+                          <td className="px-2.5 py-1.5 text-right font-mono text-slate-700">
+                            {row.total_qty}
+                          </td>
+                          <td className="px-2.5 py-1.5 text-right font-mono text-slate-800">
+                            {row.taxable_value.toFixed(2)}
+                          </td>
+                          <td className="px-2.5 py-1.5 text-right font-mono text-slate-700">
+                            {row.cgst_amount.toFixed(2)}
+                          </td>
+                          <td className="px-2.5 py-1.5 text-right font-mono text-slate-700">
+                            {row.sgst_amount.toFixed(2)}
+                          </td>
+                          <td className="px-2.5 py-1.5 text-right font-mono text-slate-700">
+                            {row.igst_amount.toFixed(2)}
+                          </td>
+                          <td className="px-2.5 py-1.5 text-right font-mono font-bold text-slate-900">
+                            {row.line_total.toFixed(2)}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
             </div>
           </div>
         )}

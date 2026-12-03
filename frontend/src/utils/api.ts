@@ -1,4 +1,5 @@
 import type {
+  AnalyticsResponse,
   CatalogVariant,
   CreditNoteDTO,
   DailyReportSummary,
@@ -9,14 +10,46 @@ import type {
 
 const API_BASE = "/api";
 
-async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
-  const resp = await fetch(`${API_BASE}${url}`, {
-    headers: {
-      "Content-Type": "application/json",
-      ...(init?.headers || {}),
-    },
-    ...init,
-  });
+export class ApiError extends Error {
+  readonly status: number;
+
+  constructor(message: string, status: number) {
+    super(message);
+    this.name = "ApiError";
+    this.status = status;
+  }
+}
+
+async function requestJson<T>(
+  url: string,
+  init?: RequestInit & { timeoutMs?: number }
+): Promise<T> {
+  const { timeoutMs = 15000, ...fetchInit } = init || {};
+  const controller = new AbortController();
+  const timer = window.setTimeout(() => controller.abort(), timeoutMs);
+
+  let resp: Response;
+  try {
+    resp = await fetch(`${API_BASE}${url}`, {
+      headers: {
+        "Content-Type": "application/json",
+        ...(fetchInit.headers || {}),
+      },
+      ...fetchInit,
+      signal: controller.signal,
+    });
+  } catch (err) {
+    if (err instanceof DOMException && err.name === "AbortError") {
+      throw new ApiError("Request timed out while contacting server", 0);
+    }
+    throw new ApiError(
+      err instanceof Error ? err.message : "Network error contacting server",
+      0
+    );
+  } finally {
+    window.clearTimeout(timer);
+  }
+
   if (!resp.ok) {
     let detail = `HTTP ${resp.status}`;
     try {
@@ -25,7 +58,7 @@ async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
     } catch {
       // ignore non-json error body
     }
-    throw new Error(detail);
+    throw new ApiError(detail, resp.status);
   }
   if (resp.status === 204) {
     return undefined as T;
@@ -64,6 +97,7 @@ export const posApi = {
     requestJson<InvoiceDTO>("/billing/checkout/", {
       method: "POST",
       body: JSON.stringify(payload),
+      timeoutMs: 20000,
     }),
   holdBill: (payload: {
     counter_id: string;
@@ -115,6 +149,8 @@ export const posApi = {
     requestJson<DailyReportSummary>(
       `/reports/daily-summary/${date ? `?date=${encodeURIComponent(date)}` : ""}`
     ),
+  getAnalytics: (days = 30) =>
+    requestJson<AnalyticsResponse>(`/reports/analytics/?days=${days}`),
   listInvoices: (params?: { q?: string; date?: string; status?: string }) => {
     const qs = new URLSearchParams();
     if (params?.q) qs.set("q", params.q);
@@ -134,6 +170,7 @@ export const posApi = {
     delta_qty: number;
     reason: "PURCHASE" | "ADJUSTMENT";
     reference_id: string;
+    client_op_id?: string;
   }) =>
     requestJson<StockLedgerDTO>("/inventory/adjust/", {
       method: "POST",
@@ -165,6 +202,7 @@ export const posApi = {
     cost_price: number;
     gst_rate: number;
     opening_stock: number;
+    client_op_id?: string;
   }) =>
     requestJson<CatalogVariant>("/catalog/quick-add/", {
       method: "POST",

@@ -1,11 +1,11 @@
 from __future__ import annotations
 
-from datetime import timedelta
+from datetime import date, datetime, time, timedelta
 from decimal import Decimal
 import uuid
 
-from django.db import transaction
-from django.db.models import Q
+from django.db import IntegrityError, transaction
+from django.db.models import Prefetch, Q
 from django.shortcuts import get_object_or_404
 from django.utils import timezone
 from rest_framework import status
@@ -103,7 +103,9 @@ def checkout(request):
 
     client_offline_id = (data.get("client_offline_id") or "").strip() or None
     if client_offline_id:
-        existing = Invoice.objects.filter(client_offline_id=client_offline_id).first()
+        existing = (
+            _invoice_queryset().filter(client_offline_id=client_offline_id).first()
+        )
         if existing:
             return Response(InvoiceSerializer(existing).data, status=status.HTTP_200_OK)
 
@@ -253,6 +255,19 @@ def checkout(request):
 
             Payment.objects.bulk_create(payment_rows)
 
+    except IntegrityError:
+        if client_offline_id:
+            existing = (
+                _invoice_queryset().filter(client_offline_id=client_offline_id).first()
+            )
+            if existing:
+                return Response(
+                    InvoiceSerializer(existing).data, status=status.HTTP_200_OK
+                )
+        return Response(
+            {"detail": "Database integrity error during checkout. Please retry."},
+            status=status.HTTP_409_CONFLICT,
+        )
     except InsufficientStockError as exc:
         return Response({"detail": str(exc)}, status=status.HTTP_409_CONFLICT)
     except (ValueError, KeyError, ProductVariant.DoesNotExist, Invoice.DoesNotExist) as exc:
@@ -334,14 +349,22 @@ def hold_bill(request):
     return Response(InvoiceSerializer(invoice).data, status=status.HTTP_201_CREATED)
 
 
+def _invoice_queryset():
+    """Base Invoice queryset with cashier joined and nested relations prefetched."""
+    return Invoice.objects.select_related("cashier").prefetch_related(
+        Prefetch(
+            "items",
+            queryset=InvoiceItem.objects.select_related("variant", "variant__product"),
+        ),
+        "payments",
+        "issued_credit_notes",
+    )
+
+
 @api_view(["GET"])
 def held_bills_list(request):
     """List parked/held bills for recall (F7)."""
-    qs = (
-        Invoice.objects.filter(status=Invoice.STATUS_HELD)
-        .prefetch_related("items", "items__variant", "items__variant__product")
-        .order_by("-created_at")
-    )
+    qs = _invoice_queryset().filter(status=Invoice.STATUS_HELD).order_by("-created_at")
     return Response(InvoiceSerializer(qs, many=True).data)
 
 
@@ -354,9 +377,7 @@ def held_bill_delete(request, pk: int):
 
 @api_view(["GET"])
 def invoice_list(request):
-    qs = Invoice.objects.prefetch_related(
-        "items", "items__variant", "items__variant__product", "payments", "issued_credit_notes"
-    ).order_by("-created_at")
+    qs = _invoice_queryset().order_by("-created_at")
     status_filter = request.query_params.get("status")
     if status_filter:
         qs = qs.filter(status=status_filter)
@@ -373,9 +394,19 @@ def invoice_list(request):
 
     date_str = (request.query_params.get("date") or "").strip()
     if date_str:
-        qs = qs.filter(created_at__date=date_str)
+        target_date = date.fromisoformat(date_str)
+        tz = timezone.get_current_timezone()
+        start_dt = timezone.make_aware(datetime.combine(target_date, time.min), tz)
+        end_dt = start_dt + timedelta(days=1)
+        qs = qs.filter(created_at__gte=start_dt, created_at__lt=end_dt)
 
-    return Response(InvoiceSerializer(qs[:100], many=True).data)
+    try:
+        limit = int(request.query_params.get("limit", 50))
+    except (TypeError, ValueError):
+        limit = 50
+    limit = max(1, min(limit, 100))
+
+    return Response(InvoiceSerializer(qs[:limit], many=True).data)
 
 
 @api_view(["GET"])
@@ -387,19 +418,10 @@ def invoice_lookup(request):
             {"detail": "Query parameter 'number' is required."},
             status=status.HTTP_400_BAD_REQUEST,
         )
-    invoice = (
-        Invoice.objects.prefetch_related(
-            "items",
-            "items__variant",
-            "items__variant__product",
-            "payments",
-            "issued_credit_notes",
-        )
-        .filter(invoice_number__iexact=number)
-        .first()
-    )
+    qs = _invoice_queryset()
+    invoice = qs.filter(invoice_number__iexact=number).first()
     if not invoice and number.isdigit():
-        invoice = Invoice.objects.filter(pk=int(number)).first()
+        invoice = qs.filter(pk=int(number)).first()
     if not invoice:
         return Response(
             {"detail": f"Invoice '{number}' not found."},

@@ -2,12 +2,16 @@ import { create } from "zustand";
 
 import type {
   CartItem,
+  CatalogQueueEntry,
   CatalogVariant,
   InvoiceDTO,
+  NewProductOpPayload,
   OfflineQueuedInvoice,
   PaymentEntry,
+  PriceUpdateOpPayload,
+  StockLedgerDTO,
 } from "../types/pos";
-import { posApi } from "../utils/api";
+import { ApiError, posApi } from "../utils/api";
 import { playErrorBuzz, playSuccessBeep } from "../utils/audioFeedback";
 import { parseEan13WeightBarcode } from "../utils/ean13WeightParser";
 import { computeBillSummary, computeCartLine } from "../utils/gstCalc";
@@ -24,6 +28,7 @@ export type PosModalType =
   | "PAYMENT"
   | "RECEIPT"
   | "REPORTS"
+  | "ANALYTICS"
   | "HISTORY"
   | "INVENTORY";
 
@@ -36,7 +41,13 @@ interface PosState {
   catalogVariants: CatalogVariant[];
   isOnline: boolean;
   isSyncing: boolean;
+  isSyncingQueue: boolean;
+  offlineQueue: OfflineQueuedInvoice[];
+  catalogQueue: CatalogQueueEntry[];
   offlineQueueCount: number;
+  failedQueueCount: number;
+  recentInvoices: InvoiceDTO[];
+  stockLedger: StockLedgerDTO[];
   lastSyncAt: string | null;
   lastLookupMs: number | null;
 
@@ -64,9 +75,36 @@ interface PosState {
 
   initStore: () => Promise<void>;
   syncCatalogNow: () => Promise<void>;
-  syncOfflineQueue: () => Promise<void>;
+  syncCatalogQueue: (force?: boolean) => Promise<void>;
+  syncOfflineQueue: (force?: boolean) => Promise<void>;
+  retryFailedInvoice: (clientOfflineId: string) => Promise<void>;
+  discardFailedInvoice: (clientOfflineId: string) => Promise<void>;
+  retryFailedCatalogOp: (clientOpId: string) => Promise<void>;
+  discardFailedCatalogOp: (clientOpId: string) => Promise<void>;
+  queueStockAdjustment: (params: {
+    variant: CatalogVariant;
+    deltaQty: number;
+    reason: "PURCHASE" | "ADJUSTMENT";
+    referenceId: string;
+  }) => Promise<StockLedgerDTO>;
+  queueNewProduct: (
+    params: Omit<NewProductOpPayload, "client_op_id"> & {
+      departmentName: string;
+      departmentCode: string;
+    }
+  ) => Promise<CatalogVariant>;
+  queuePriceUpdate: (
+    params: Omit<PriceUpdateOpPayload, "variant_id"> & { variant: CatalogVariant }
+  ) => Promise<void>;
+  refreshStockLedger: () => Promise<StockLedgerDTO[]>;
+  refreshRecentInvoices: (params?: {
+    q?: string;
+    date?: string;
+    status?: string;
+  }) => Promise<InvoiceDTO[]>;
   setActiveModal: (modal: PosModalType) => void;
   showToast: (type: ToastMessage["type"], text: string) => void;
+  clearToast: () => void;
 
   setCustomerDetails: (name: string, phone: string) => void;
   setIsInterstate: (interstate: boolean) => void;
@@ -107,11 +145,97 @@ function rebuildLines(items: CartItem[], isInterstate: boolean): CartItem[] {
   );
 }
 
+function adjustVariantsWithQueues(
+  serverVariants: CatalogVariant[],
+  catalogQueue: CatalogQueueEntry[],
+  invoiceQueue: OfflineQueuedInvoice[]
+): CatalogVariant[] {
+  const byId = new Map<number, CatalogVariant>();
+  for (const v of serverVariants) {
+    byId.set(v.id, { ...v });
+  }
+
+  for (const op of catalogQueue) {
+    if (op.sync_status === "FAILED") continue;
+    if (op.kind === "NEW_PRODUCT") {
+      const alreadyExists = Array.from(byId.values()).some(
+        (v) => v.sku.toUpperCase() === op.preview_variant.sku.toUpperCase()
+      );
+      if (!alreadyExists && !byId.has(op.temp_variant_id)) {
+        byId.set(op.temp_variant_id, { ...op.preview_variant });
+      }
+    } else if (op.kind === "PRICE_UPDATE") {
+      const target = byId.get(op.payload.variant_id);
+      if (target) {
+        byId.set(target.id, {
+          ...target,
+          mrp: op.payload.mrp,
+          selling_price: op.payload.selling_price,
+          cost_price: op.payload.cost_price,
+          gst_rate: op.payload.gst_rate,
+        });
+      }
+    } else if (op.kind === "STOCK_ADJUST") {
+      const target = byId.get(op.payload.variant_id);
+      if (target) {
+        byId.set(target.id, {
+          ...target,
+          stock_qty: Math.max(
+            0,
+            Number((target.stock_qty + op.payload.delta_qty).toFixed(3))
+          ),
+        });
+      }
+    }
+  }
+
+  for (const entry of invoiceQueue) {
+    if (entry.sync_status === "FAILED") continue;
+    for (const item of entry.payload.items) {
+      const target = byId.get(item.variant_id);
+      if (target) {
+        byId.set(target.id, {
+          ...target,
+          stock_qty: Math.max(
+            0,
+            Number((target.stock_qty - item.quantity).toFixed(3))
+          ),
+        });
+      }
+    }
+  }
+
+  return Array.from(byId.values());
+}
+
+function countAllQueueItems(
+  invoiceQueue: OfflineQueuedInvoice[],
+  catalogQueue: CatalogQueueEntry[]
+) {
+  const total = invoiceQueue.length + catalogQueue.length;
+  const failed =
+    invoiceQueue.filter((q) => q.sync_status === "FAILED").length +
+    catalogQueue.filter((q) => q.sync_status === "FAILED").length;
+  return { total, failed };
+}
+
+let activeCatalogQueuePromise: Promise<void> | null = null;
+let rerunCatalogQueueRequested = false;
+let activeQueueSyncPromise: Promise<void> | null = null;
+let rerunQueueRequested = false;
+let activeToastTimer: number | null = null;
+
 export const usePosStore = create<PosState>((set, get) => ({
   catalogVariants: [],
   isOnline: typeof navigator !== "undefined" ? navigator.onLine : true,
   isSyncing: false,
+  isSyncingQueue: false,
+  offlineQueue: [],
+  catalogQueue: [],
   offlineQueueCount: 0,
+  failedQueueCount: 0,
+  recentInvoices: [],
+  stockLedger: [],
   lastSyncAt: null,
   lastLookupMs: null,
 
@@ -133,7 +257,25 @@ export const usePosStore = create<PosState>((set, get) => ({
   scaleRawText: "",
 
   showToast: (type, text) => {
+    if (typeof window !== "undefined") {
+      if (activeToastTimer !== null) {
+        window.clearTimeout(activeToastTimer);
+      }
+      const durationMs = type === "error" ? 7000 : 4000;
+      activeToastTimer = window.setTimeout(() => {
+        activeToastTimer = null;
+        set({ toast: null });
+      }, durationMs);
+    }
     set({ toast: { type, text } });
+  },
+
+  clearToast: () => {
+    if (typeof window !== "undefined" && activeToastTimer !== null) {
+      window.clearTimeout(activeToastTimer);
+      activeToastTimer = null;
+    }
+    set({ toast: null });
   },
 
   setActiveModal: (modal) => set({ activeModal: modal }),
@@ -150,31 +292,85 @@ export const usePosStore = create<PosState>((set, get) => ({
 
   initStore: async () => {
     try {
-      const cached = await offlineDb.loadCatalog();
-      const queue = await offlineDb.getOfflineQueue();
-      if (cached.length > 0) {
-        set({
-          catalogVariants: cached,
-          offlineQueueCount: queue.length,
-        });
-      } else {
-        set({ offlineQueueCount: queue.length });
+      const [cachedCatalog, rawQueue, rawCatalogQueue, cachedInvoices, cachedLedger] =
+        await Promise.all([
+          offlineDb.loadCatalog(),
+          offlineDb.getOfflineQueue(),
+          offlineDb.getCatalogQueue(),
+          offlineDb.loadRecentInvoices(),
+          offlineDb.loadStockLedger(),
+        ]);
+
+      // Reset any SYNCING entries left behind by a browser refresh/close
+      const recoveredQueue = rawQueue.map((entry) =>
+        entry.sync_status === "SYNCING"
+          ? {
+              ...entry,
+              sync_status: "PENDING" as const,
+              next_retry_at: 0,
+              preview_invoice: {
+                ...entry.preview_invoice,
+                sync_status: "PENDING" as const,
+              },
+            }
+          : entry
+      );
+      for (const entry of recoveredQueue) {
+        if (entry.sync_status === "PENDING") {
+          await offlineDb.updateOfflineInvoice(entry.client_offline_id, {
+            sync_status: "PENDING",
+            next_retry_at: 0,
+          });
+        }
       }
+
+      const recoveredCatalogQueue = rawCatalogQueue.map((entry) =>
+        entry.sync_status === "SYNCING"
+          ? { ...entry, sync_status: "PENDING" as const, next_retry_at: 0 }
+          : entry
+      );
+      for (const entry of recoveredCatalogQueue) {
+        if (entry.sync_status === "PENDING") {
+          await offlineDb.updateCatalogOp(entry.client_op_id, {
+            sync_status: "PENDING",
+            next_retry_at: 0,
+          });
+        }
+      }
+
+      const counts = countAllQueueItems(recoveredQueue, recoveredCatalogQueue);
+      set({
+        catalogVariants:
+          cachedCatalog.length > 0 ? cachedCatalog : get().catalogVariants,
+        offlineQueue: recoveredQueue,
+        catalogQueue: recoveredCatalogQueue,
+        offlineQueueCount: counts.total,
+        failedQueueCount: counts.failed,
+        recentInvoices: cachedInvoices,
+        stockLedger: cachedLedger,
+      });
     } catch {
       // IndexedDB unavailable in restricted mode
     }
 
+    await get().syncCatalogQueue(true);
+    await get().syncOfflineQueue(true);
     await get().syncCatalogNow();
-    await get().syncOfflineQueue();
+    void get().refreshRecentInvoices();
   },
 
   syncCatalogNow: async () => {
     set({ isSyncing: true });
     try {
       const res = await posApi.syncCatalog();
-      await offlineDb.saveCatalog(res.variants);
+      const effectiveVariants = adjustVariantsWithQueues(
+        res.variants,
+        get().catalogQueue,
+        get().offlineQueue
+      );
+      await offlineDb.saveCatalog(effectiveVariants);
       set({
-        catalogVariants: res.variants,
+        catalogVariants: effectiveVariants,
         lastSyncAt: res.synced_at,
         isOnline: true,
         isSyncing: false,
@@ -184,31 +380,980 @@ export const usePosStore = create<PosState>((set, get) => ({
     }
   },
 
-  syncOfflineQueue: async () => {
+  refreshStockLedger: async () => {
     try {
-      const queue = await offlineDb.getOfflineQueue();
-      set({ offlineQueueCount: queue.length });
-      if (queue.length === 0) return;
-
-      let synced = 0;
-      for (const entry of queue) {
-        try {
-          await posApi.checkout(entry.payload);
-          await offlineDb.removeOfflineInvoice(entry.client_offline_id);
-          synced += 1;
-        } catch {
-          break;
+      const serverEntries = await posApi.getStockLedger();
+      const pendingCatalogOps = get().catalogQueue;
+      const pendingLedgerMap = new Map(
+        get()
+          .stockLedger.filter((r) => r.client_op_id)
+          .map((r) => [r.client_op_id!, r])
+      );
+      const pendingRows: StockLedgerDTO[] = [];
+      for (const op of pendingCatalogOps) {
+        if (op.kind !== "STOCK_ADJUST" && op.kind !== "NEW_PRODUCT") continue;
+        const alreadyInServer = serverEntries.some((s) =>
+          s.reference_id.includes(`[${op.client_op_id}]`)
+        );
+        if (alreadyInServer) continue;
+        const existingLocal = pendingLedgerMap.get(op.client_op_id);
+        if (existingLocal) {
+          pendingRows.push({
+            ...existingLocal,
+            sync_status: op.sync_status,
+            sync_error: op.last_error,
+          });
         }
       }
-      const remaining = await offlineDb.getOfflineQueue();
-      set({ offlineQueueCount: remaining.length, isOnline: true });
-      if (synced > 0) {
-        get().showToast("success", `Synced ${synced} offline queued invoice(s).`);
-        await get().syncCatalogNow();
+      const merged = [...pendingRows, ...serverEntries].slice(0, 200);
+      set({ stockLedger: merged, isOnline: true });
+      await offlineDb.saveStockLedger(merged);
+      return merged;
+    } catch (err) {
+      if (!(err instanceof ApiError) || err.status === 0) {
+        set({ isOnline: false });
       }
-    } catch {
-      // ignore
+      throw err;
     }
+  },
+
+  queueStockAdjustment: async ({ variant, deltaQty, reason, referenceId }) => {
+    const cleanQty =
+      variant.unit_type === "PCS"
+        ? Math.round(deltaQty)
+        : Number(deltaQty.toFixed(3));
+    if (cleanQty === 0) {
+      throw new Error("Enter a non-zero stock quantity.");
+    }
+    const nextBalance = Number((variant.stock_qty + cleanQty).toFixed(3));
+    if (nextBalance < 0) {
+      throw new Error(
+        `Insufficient stock for ${variant.sku} (${variant.product_name}): available ${variant.stock_qty}, requested ${-cleanQty}.`
+      );
+    }
+
+    const opId = `STK-${Date.now().toString(36).toUpperCase()}-${Math.random()
+      .toString(36)
+      .slice(2, 6)
+      .toUpperCase()}`;
+    const cleanRef = referenceId.trim() || "MANUAL-INWARD";
+    const nowIso = new Date().toISOString();
+
+    const entry: CatalogQueueEntry = {
+      client_op_id: opId,
+      created_at: nowIso,
+      sync_status: "PENDING",
+      retry_count: 0,
+      next_retry_at: 0,
+      kind: "STOCK_ADJUST",
+      label: `${variant.sku} (${cleanQty > 0 ? `+${cleanQty}` : cleanQty})`,
+      payload: {
+        variant_id: variant.id,
+        delta_qty: cleanQty,
+        reason,
+        reference_id: cleanRef,
+        client_op_id: opId,
+      },
+    };
+
+    const previewLedger: StockLedgerDTO = {
+      id: -Date.now(),
+      variant: variant.id,
+      sku: variant.sku,
+      product_name: variant.product_name,
+      change_qty: cleanQty,
+      balance_after: nextBalance,
+      reason,
+      reference_id: cleanRef,
+      created_at: nowIso,
+      sync_status: "PENDING",
+      client_op_id: opId,
+    };
+
+    await offlineDb.enqueueCatalogOp(entry);
+    await offlineDb.updateCachedVariantStocks([
+      { variantId: variant.id, deltaQty: cleanQty },
+    ]);
+
+    const nextLedger = [previewLedger, ...get().stockLedger].slice(0, 200);
+    await offlineDb.saveStockLedger(nextLedger);
+
+    set((state) => {
+      const nextCatalogQueue = [...state.catalogQueue, entry];
+      const counts = countAllQueueItems(state.offlineQueue, nextCatalogQueue);
+      return {
+        catalogVariants: state.catalogVariants.map((v) =>
+          v.id === variant.id ? { ...v, stock_qty: nextBalance } : v
+        ),
+        catalogQueue: nextCatalogQueue,
+        offlineQueueCount: counts.total,
+        failedQueueCount: counts.failed,
+        stockLedger: nextLedger,
+      };
+    });
+
+    void get().syncCatalogQueue(true);
+    return previewLedger;
+  },
+
+  queueNewProduct: async (params) => {
+    const cleanSku = params.sku.trim().toUpperCase();
+    const cleanName = params.product_name.trim();
+    const cleanHsn = params.hsn_code.trim();
+    if (!cleanName || !cleanSku || !cleanHsn) {
+      throw new Error("Product Name, SKU, and HSN Code are required.");
+    }
+    const dupSku = get().catalogVariants.find(
+      (v) => v.sku.toUpperCase() === cleanSku
+    );
+    if (dupSku) {
+      throw new Error(`SKU '${cleanSku}' already exists (${dupSku.product_name}).`);
+    }
+    const cleanBarcode = (params.barcode || "").trim();
+    if (cleanBarcode) {
+      const dupBarcode = get().catalogVariants.find(
+        (v) => v.barcode === cleanBarcode
+      );
+      if (dupBarcode) {
+        throw new Error(
+          `Barcode '${cleanBarcode}' already assigned to ${dupBarcode.sku}.`
+        );
+      }
+    }
+    const cleanPlu = (params.plu_code || "").trim();
+    if (cleanPlu && (cleanPlu.length !== 5 || !/^\d{5}$/.test(cleanPlu))) {
+      throw new Error("PLU code must be exactly 5 numeric digits.");
+    }
+
+    const opId = `NEW-${Date.now().toString(36).toUpperCase()}-${Math.random()
+      .toString(36)
+      .slice(2, 6)
+      .toUpperCase()}`;
+    const tempId = -Date.now();
+    const nowIso = new Date().toISOString();
+    const previewBarcode = cleanBarcode || `PENDING-${cleanSku}`;
+
+    const previewVariant: CatalogVariant = {
+      id: tempId,
+      product: tempId,
+      product_id: tempId,
+      product_name: cleanName,
+      department_id: params.department_id,
+      department_name: params.departmentName,
+      department_code: params.departmentCode,
+      category_name: params.category_name.trim() || "General",
+      hsn_code: cleanHsn,
+      tax_inclusive: params.tax_inclusive,
+      is_apparel_slab: params.is_apparel_slab,
+      sku: cleanSku,
+      barcode: previewBarcode,
+      plu_code: cleanPlu || null,
+      size: (params.size || "").trim(),
+      color: (params.color || "").trim(),
+      unit_type: params.unit_type,
+      mrp: params.mrp,
+      selling_price: params.selling_price,
+      cost_price: params.cost_price,
+      gst_rate: params.gst_rate,
+      stock_qty: params.opening_stock,
+    };
+
+    const payload: NewProductOpPayload = {
+      department_id: params.department_id,
+      category_name: params.category_name.trim() || "General",
+      product_name: cleanName,
+      hsn_code: cleanHsn,
+      tax_inclusive: params.tax_inclusive,
+      is_apparel_slab: params.is_apparel_slab,
+      sku: cleanSku,
+      barcode: cleanBarcode,
+      plu_code: cleanPlu,
+      size: (params.size || "").trim(),
+      color: (params.color || "").trim(),
+      unit_type: params.unit_type,
+      mrp: params.mrp,
+      selling_price: params.selling_price,
+      cost_price: params.cost_price,
+      gst_rate: params.gst_rate,
+      opening_stock: params.opening_stock,
+      client_op_id: opId,
+    };
+
+    const entry: CatalogQueueEntry = {
+      client_op_id: opId,
+      created_at: nowIso,
+      sync_status: "PENDING",
+      retry_count: 0,
+      next_retry_at: 0,
+      kind: "NEW_PRODUCT",
+      label: `New SKU ${cleanSku} (${cleanName})`,
+      temp_variant_id: tempId,
+      payload,
+      preview_variant: previewVariant,
+    };
+
+    await offlineDb.enqueueCatalogOp(entry);
+    await offlineDb.upsertCachedVariant(previewVariant);
+
+    let nextLedger = get().stockLedger;
+    if (params.opening_stock > 0) {
+      const openingRow: StockLedgerDTO = {
+        id: -Date.now() - 1,
+        variant: tempId,
+        sku: cleanSku,
+        product_name: cleanName,
+        change_qty: params.opening_stock,
+        balance_after: params.opening_stock,
+        reason: "PURCHASE",
+        reference_id: "OPENING-STOCK",
+        created_at: nowIso,
+        sync_status: "PENDING",
+        client_op_id: opId,
+      };
+      nextLedger = [openingRow, ...nextLedger].slice(0, 200);
+      await offlineDb.saveStockLedger(nextLedger);
+    }
+
+    set((state) => {
+      const nextCatalogQueue = [...state.catalogQueue, entry];
+      const counts = countAllQueueItems(state.offlineQueue, nextCatalogQueue);
+      return {
+        catalogVariants: [previewVariant, ...state.catalogVariants],
+        catalogQueue: nextCatalogQueue,
+        offlineQueueCount: counts.total,
+        failedQueueCount: counts.failed,
+        stockLedger: nextLedger,
+      };
+    });
+
+    void get().syncCatalogQueue(true);
+    return previewVariant;
+  },
+
+  queuePriceUpdate: async ({ variant, mrp, selling_price, cost_price, gst_rate }) => {
+    const opId = `PRC-${Date.now().toString(36).toUpperCase()}-${Math.random()
+      .toString(36)
+      .slice(2, 6)
+      .toUpperCase()}`;
+    const entry: CatalogQueueEntry = {
+      client_op_id: opId,
+      created_at: new Date().toISOString(),
+      sync_status: "PENDING",
+      retry_count: 0,
+      next_retry_at: 0,
+      kind: "PRICE_UPDATE",
+      label: `Price ${variant.sku} -> ₹${selling_price.toFixed(2)}`,
+      payload: {
+        variant_id: variant.id,
+        mrp,
+        selling_price,
+        cost_price,
+        gst_rate,
+      },
+    };
+
+    await offlineDb.enqueueCatalogOp(entry);
+    await offlineDb.updateCachedVariantFields(variant.id, {
+      mrp,
+      selling_price,
+      cost_price,
+      gst_rate,
+    });
+
+    set((state) => {
+      const nextCatalogQueue = [...state.catalogQueue, entry];
+      const counts = countAllQueueItems(state.offlineQueue, nextCatalogQueue);
+      const nextVariants = state.catalogVariants.map((v) =>
+        v.id === variant.id
+          ? { ...v, mrp, selling_price, cost_price, gst_rate }
+          : v
+      );
+      const nextCart = state.cartItems.map((it) =>
+        it.variant.id === variant.id
+          ? computeCartLine(
+              { ...it.variant, mrp, selling_price, cost_price, gst_rate },
+              it.quantity,
+              it.discountPercent,
+              state.isInterstate,
+              selling_price
+            )
+          : it
+      );
+      return {
+        catalogVariants: nextVariants,
+        cartItems: nextCart,
+        catalogQueue: nextCatalogQueue,
+        offlineQueueCount: counts.total,
+        failedQueueCount: counts.failed,
+      };
+    });
+
+    void get().syncCatalogQueue(true);
+  },
+
+  syncCatalogQueue: async (force = false) => {
+    if (activeCatalogQueuePromise) {
+      if (force) rerunCatalogQueueRequested = true;
+      return activeCatalogQueuePromise;
+    }
+
+    const runCatalogSync = async () => {
+      set({ isSyncingQueue: true });
+      let syncedCount = 0;
+      try {
+        const queue = await offlineDb.getCatalogQueue();
+        set((state) => {
+          const counts = countAllQueueItems(state.offlineQueue, queue);
+          return {
+            catalogQueue: queue,
+            offlineQueueCount: counts.total,
+            failedQueueCount: counts.failed,
+          };
+        });
+        if (queue.length === 0) return;
+
+        const now = Date.now();
+        for (const entry of queue) {
+          if (entry.sync_status === "FAILED") continue;
+          if (!force && entry.next_retry_at && entry.next_retry_at > now) {
+            continue;
+          }
+
+          await offlineDb.updateCatalogOp(entry.client_op_id, {
+            sync_status: "SYNCING",
+          });
+          set((state) => ({
+            catalogQueue: state.catalogQueue.map((q) =>
+              q.client_op_id === entry.client_op_id
+                ? { ...q, sync_status: "SYNCING" }
+                : q
+            ),
+            stockLedger: state.stockLedger.map((r) =>
+              r.client_op_id === entry.client_op_id
+                ? { ...r, sync_status: "SYNCING" }
+                : r
+            ),
+          }));
+
+          try {
+            if (entry.kind === "STOCK_ADJUST") {
+              const latestOp =
+                (await offlineDb.getCatalogQueue()).find(
+                  (q) => q.client_op_id === entry.client_op_id
+                ) ?? entry;
+              if (latestOp.kind !== "STOCK_ADJUST") continue;
+              const serverLedger = await posApi.adjustStock(latestOp.payload);
+              await offlineDb.removeCatalogOp(entry.client_op_id);
+              syncedCount += 1;
+
+              set((state) => {
+                const nextCatalogQueue = state.catalogQueue.filter(
+                  (q) => q.client_op_id !== entry.client_op_id
+                );
+                const counts = countAllQueueItems(
+                  state.offlineQueue,
+                  nextCatalogQueue
+                );
+                const nextLedger = state.stockLedger.map((r) =>
+                  r.client_op_id === entry.client_op_id ? serverLedger : r
+                );
+                void offlineDb.saveStockLedger(nextLedger);
+                return {
+                  isOnline: true,
+                  catalogQueue: nextCatalogQueue,
+                  offlineQueueCount: counts.total,
+                  failedQueueCount: counts.failed,
+                  stockLedger: nextLedger,
+                };
+              });
+            } else if (entry.kind === "NEW_PRODUCT") {
+              const serverVariant = await posApi.quickAddProduct(entry.payload);
+              await offlineDb.replaceCachedTempVariant(
+                entry.temp_variant_id,
+                serverVariant
+              );
+
+              // Remap any pending catalog ops & offline invoices referencing temp_variant_id
+              const remainingCatalogOps = await offlineDb.getCatalogQueue();
+              for (const op of remainingCatalogOps) {
+                if (op.client_op_id === entry.client_op_id) continue;
+                if (
+                  (op.kind === "STOCK_ADJUST" || op.kind === "PRICE_UPDATE") &&
+                  op.payload.variant_id === entry.temp_variant_id
+                ) {
+                  await offlineDb.updateCatalogOp(op.client_op_id, {
+                    payload: { ...op.payload, variant_id: serverVariant.id },
+                  } as Partial<CatalogQueueEntry>);
+                }
+              }
+
+              const pendingInvoices = await offlineDb.getOfflineQueue();
+              for (const inv of pendingInvoices) {
+                if (
+                  inv.payload.items.some(
+                    (it) => it.variant_id === entry.temp_variant_id
+                  )
+                ) {
+                  await offlineDb.updateOfflineInvoice(inv.client_offline_id, {
+                    payload: {
+                      ...inv.payload,
+                      items: inv.payload.items.map((it) =>
+                        it.variant_id === entry.temp_variant_id
+                          ? { ...it, variant_id: serverVariant.id }
+                          : it
+                      ),
+                    },
+                  });
+                }
+              }
+
+              await offlineDb.removeCatalogOp(entry.client_op_id);
+              syncedCount += 1;
+
+              set((state) => {
+                const nextCatalogQueue: CatalogQueueEntry[] = state.catalogQueue
+                  .filter((q) => q.client_op_id !== entry.client_op_id)
+                  .map((op): CatalogQueueEntry => {
+                    if (
+                      op.kind === "STOCK_ADJUST" &&
+                      op.payload.variant_id === entry.temp_variant_id
+                    ) {
+                      return {
+                        ...op,
+                        payload: { ...op.payload, variant_id: serverVariant.id },
+                      };
+                    }
+                    if (
+                      op.kind === "PRICE_UPDATE" &&
+                      op.payload.variant_id === entry.temp_variant_id
+                    ) {
+                      return {
+                        ...op,
+                        payload: { ...op.payload, variant_id: serverVariant.id },
+                      };
+                    }
+                    return op;
+                  });
+                const nextOfflineQueue = state.offlineQueue.map((inv) => ({
+                  ...inv,
+                  payload: {
+                    ...inv.payload,
+                    items: inv.payload.items.map((it) =>
+                      it.variant_id === entry.temp_variant_id
+                        ? { ...it, variant_id: serverVariant.id }
+                        : it
+                    ),
+                  },
+                }));
+                const counts = countAllQueueItems(
+                  nextOfflineQueue,
+                  nextCatalogQueue
+                );
+                const nextLedger = state.stockLedger.map((r) =>
+                  r.client_op_id === entry.client_op_id ||
+                  r.variant === entry.temp_variant_id
+                    ? {
+                        ...r,
+                        variant: serverVariant.id,
+                        sync_status:
+                          r.client_op_id === entry.client_op_id
+                            ? undefined
+                            : r.sync_status,
+                      }
+                    : r
+                );
+                void offlineDb.saveStockLedger(nextLedger);
+                return {
+                  isOnline: true,
+                  catalogQueue: nextCatalogQueue,
+                  offlineQueue: nextOfflineQueue,
+                  offlineQueueCount: counts.total,
+                  failedQueueCount: counts.failed,
+                  catalogVariants: state.catalogVariants.map((v) =>
+                    v.id === entry.temp_variant_id
+                      ? { ...serverVariant, stock_qty: v.stock_qty }
+                      : v
+                  ),
+                  cartItems: state.cartItems.map((it) =>
+                    it.variant.id === entry.temp_variant_id
+                      ? { ...it, variant: serverVariant }
+                      : it
+                  ),
+                  stockLedger: nextLedger,
+                };
+              });
+            } else if (entry.kind === "PRICE_UPDATE") {
+              const latestOp =
+                (await offlineDb.getCatalogQueue()).find(
+                  (q) => q.client_op_id === entry.client_op_id
+                ) ?? entry;
+              if (latestOp.kind !== "PRICE_UPDATE") continue;
+              const { variant_id, ...body } = latestOp.payload;
+              await posApi.updateVariantPrice(variant_id, body);
+              await offlineDb.removeCatalogOp(entry.client_op_id);
+              syncedCount += 1;
+
+              set((state) => {
+                const nextCatalogQueue = state.catalogQueue.filter(
+                  (q) => q.client_op_id !== entry.client_op_id
+                );
+                const counts = countAllQueueItems(
+                  state.offlineQueue,
+                  nextCatalogQueue
+                );
+                return {
+                  isOnline: true,
+                  catalogQueue: nextCatalogQueue,
+                  offlineQueueCount: counts.total,
+                  failedQueueCount: counts.failed,
+                };
+              });
+            }
+          } catch (err) {
+            const message =
+              err instanceof Error ? err.message : "Database sync error";
+            const isValidationConflict =
+              err instanceof ApiError &&
+              err.status >= 400 &&
+              err.status < 500 &&
+              err.status !== 408 &&
+              err.status !== 429;
+
+            if (isValidationConflict) {
+              await offlineDb.updateCatalogOp(entry.client_op_id, {
+                sync_status: "FAILED",
+                last_error: message,
+              });
+              set((state) => {
+                const nextCatalogQueue = state.catalogQueue.map((q) =>
+                  q.client_op_id === entry.client_op_id
+                    ? { ...q, sync_status: "FAILED" as const, last_error: message }
+                    : q
+                );
+                const counts = countAllQueueItems(
+                  state.offlineQueue,
+                  nextCatalogQueue
+                );
+                return {
+                  isOnline: true,
+                  catalogQueue: nextCatalogQueue,
+                  offlineQueueCount: counts.total,
+                  failedQueueCount: counts.failed,
+                  stockLedger: state.stockLedger.map((r) =>
+                    r.client_op_id === entry.client_op_id
+                      ? { ...r, sync_status: "FAILED", sync_error: message }
+                      : r
+                  ),
+                };
+              });
+              get().showToast(
+                "error",
+                `${entry.label} failed to sync: ${message}`
+              );
+              continue;
+            }
+
+            const retryCount = (entry.retry_count ?? 0) + 1;
+            const backoffMs = Math.min(
+              30000,
+              3000 * Math.pow(2, Math.min(retryCount - 1, 4))
+            );
+            const nextRetryAt = Date.now() + backoffMs;
+            await offlineDb.updateCatalogOp(entry.client_op_id, {
+              sync_status: "PENDING",
+              retry_count: retryCount,
+              last_error: message,
+              next_retry_at: nextRetryAt,
+            });
+            set((state) => ({
+              isOnline:
+                err instanceof ApiError && err.status >= 500 ? true : false,
+              catalogQueue: state.catalogQueue.map((q) =>
+                q.client_op_id === entry.client_op_id
+                  ? {
+                      ...q,
+                      sync_status: "PENDING",
+                      retry_count: retryCount,
+                      last_error: message,
+                      next_retry_at: nextRetryAt,
+                    }
+                  : q
+              ),
+              stockLedger: state.stockLedger.map((r) =>
+                r.client_op_id === entry.client_op_id
+                  ? { ...r, sync_status: "PENDING", sync_error: message }
+                  : r
+              ),
+            }));
+            break;
+          }
+        }
+      } finally {
+        set({ isSyncingQueue: false });
+      }
+
+      if (syncedCount > 0) {
+        void get().syncCatalogNow();
+        void get().refreshStockLedger().catch(() => {});
+      }
+    };
+
+    activeCatalogQueuePromise = (async () => {
+      try {
+        await runCatalogSync();
+        while (rerunCatalogQueueRequested) {
+          rerunCatalogQueueRequested = false;
+          await runCatalogSync();
+        }
+      } finally {
+        activeCatalogQueuePromise = null;
+        rerunCatalogQueueRequested = false;
+      }
+    })();
+
+    return activeCatalogQueuePromise;
+  },
+
+  retryFailedCatalogOp: async (clientOpId) => {
+    await offlineDb.updateCatalogOp(clientOpId, {
+      sync_status: "PENDING",
+      last_error: undefined,
+      next_retry_at: 0,
+    });
+    set((state) => {
+      const nextCatalogQueue = state.catalogQueue.map((q) =>
+        q.client_op_id === clientOpId
+          ? {
+              ...q,
+              sync_status: "PENDING" as const,
+              last_error: undefined,
+              next_retry_at: 0,
+            }
+          : q
+      );
+      const counts = countAllQueueItems(state.offlineQueue, nextCatalogQueue);
+      return {
+        catalogQueue: nextCatalogQueue,
+        offlineQueueCount: counts.total,
+        failedQueueCount: counts.failed,
+        stockLedger: state.stockLedger.map((r) =>
+          r.client_op_id === clientOpId
+            ? { ...r, sync_status: "PENDING", sync_error: undefined }
+            : r
+        ),
+      };
+    });
+    await get().syncCatalogQueue(true);
+  },
+
+  discardFailedCatalogOp: async (clientOpId) => {
+    await offlineDb.removeCatalogOp(clientOpId);
+    set((state) => {
+      const nextCatalogQueue = state.catalogQueue.filter(
+        (q) => q.client_op_id !== clientOpId
+      );
+      const counts = countAllQueueItems(state.offlineQueue, nextCatalogQueue);
+      const nextLedger = state.stockLedger.filter(
+        (r) => r.client_op_id !== clientOpId
+      );
+      void offlineDb.saveStockLedger(nextLedger);
+      return {
+        catalogQueue: nextCatalogQueue,
+        offlineQueueCount: counts.total,
+        failedQueueCount: counts.failed,
+        stockLedger: nextLedger,
+      };
+    });
+    void get().syncCatalogNow();
+  },
+
+  refreshRecentInvoices: async (params) => {
+    const isUnfiltered = !params?.q && !params?.date && !params?.status;
+    try {
+      const data = await posApi.listInvoices(params);
+      set({ isOnline: true });
+      if (isUnfiltered) {
+        set({ recentInvoices: data });
+        await offlineDb.saveRecentInvoices(data);
+      }
+      return data;
+    } catch (err) {
+      if (!(err instanceof ApiError) || err.status === 0) {
+        set({ isOnline: false });
+      }
+      throw err;
+    }
+  },
+
+  syncOfflineQueue: async (force = false) => {
+    if (activeQueueSyncPromise) {
+      if (force) rerunQueueRequested = true;
+      return activeQueueSyncPromise;
+    }
+
+    const runSync = async () => {
+      // Always flush catalog/stock updates first so new SKUs & inward stock exist in MySQL before bills
+      if (get().catalogQueue.some((q) => q.sync_status !== "FAILED")) {
+        await get().syncCatalogQueue(force);
+      }
+
+      set({ isSyncingQueue: true });
+      let syncedCount = 0;
+      try {
+        const queue = await offlineDb.getOfflineQueue();
+        const countsInitial = countAllQueueItems(queue, get().catalogQueue);
+        set({
+          offlineQueue: queue,
+          offlineQueueCount: countsInitial.total,
+          failedQueueCount: countsInitial.failed,
+        });
+        if (queue.length === 0) return;
+
+        const now = Date.now();
+        for (const entry of queue) {
+          if (entry.sync_status === "FAILED") continue;
+          if (!force && entry.next_retry_at && entry.next_retry_at > now) {
+            continue;
+          }
+          // Skip invoice temporarily if a new product it references is still failed or pending
+          const latestEntry =
+            (await offlineDb.getOfflineQueue()).find(
+              (q) => q.client_offline_id === entry.client_offline_id
+            ) ?? entry;
+          if (latestEntry.payload.items.some((it) => it.variant_id < 0)) {
+            continue;
+          }
+
+          await offlineDb.updateOfflineInvoice(entry.client_offline_id, {
+            sync_status: "SYNCING",
+          });
+          set((state) => ({
+            offlineQueue: state.offlineQueue.map((q) =>
+              q.client_offline_id === entry.client_offline_id
+                ? {
+                    ...q,
+                    sync_status: "SYNCING",
+                    preview_invoice: {
+                      ...q.preview_invoice,
+                      sync_status: "SYNCING",
+                    },
+                  }
+                : q
+            ),
+            lastCompletedInvoice:
+              state.lastCompletedInvoice?.client_offline_id ===
+              entry.client_offline_id
+                ? {
+                    ...state.lastCompletedInvoice,
+                    sync_status: "SYNCING",
+                  }
+                : state.lastCompletedInvoice,
+          }));
+
+          try {
+            const serverInvoice = await posApi.checkout(latestEntry.payload);
+            await offlineDb.replaceOfflineInvoiceWithServer(
+              entry.client_offline_id,
+              serverInvoice
+            );
+            syncedCount += 1;
+
+            set((state) => {
+              const nextQueue = state.offlineQueue.filter(
+                (q) => q.client_offline_id !== entry.client_offline_id
+              );
+              const nextRecent = [
+                serverInvoice,
+                ...state.recentInvoices.filter(
+                  (inv) =>
+                    inv.id !== serverInvoice.id &&
+                    inv.client_offline_id !== entry.client_offline_id
+                ),
+              ].slice(0, 100);
+
+              const counts = countAllQueueItems(nextQueue, state.catalogQueue);
+              return {
+                isOnline: true,
+                offlineQueue: nextQueue,
+                offlineQueueCount: counts.total,
+                failedQueueCount: counts.failed,
+                recentInvoices: nextRecent,
+                lastCompletedInvoice:
+                  state.lastCompletedInvoice?.client_offline_id ===
+                  entry.client_offline_id
+                    ? { ...serverInvoice, is_offline_queued: false }
+                    : state.lastCompletedInvoice,
+              };
+            });
+          } catch (err) {
+            const message =
+              err instanceof Error ? err.message : "Database sync error";
+            const isValidationConflict =
+              err instanceof ApiError &&
+              err.status >= 400 &&
+              err.status < 500 &&
+              err.status !== 408 &&
+              err.status !== 429;
+
+            if (isValidationConflict) {
+              await offlineDb.updateOfflineInvoice(entry.client_offline_id, {
+                sync_status: "FAILED",
+                last_error: message,
+              });
+              set((state) => {
+                const nextQueue = state.offlineQueue.map((q) =>
+                  q.client_offline_id === entry.client_offline_id
+                    ? {
+                        ...q,
+                        sync_status: "FAILED" as const,
+                        last_error: message,
+                        preview_invoice: {
+                          ...q.preview_invoice,
+                          sync_status: "FAILED" as const,
+                          sync_error: message,
+                        },
+                      }
+                    : q
+                );
+                const counts = countAllQueueItems(nextQueue, state.catalogQueue);
+                return {
+                  isOnline: true,
+                  offlineQueue: nextQueue,
+                  offlineQueueCount: counts.total,
+                  failedQueueCount: counts.failed,
+                  lastCompletedInvoice:
+                    state.lastCompletedInvoice?.client_offline_id ===
+                    entry.client_offline_id
+                      ? {
+                          ...state.lastCompletedInvoice,
+                          sync_status: "FAILED",
+                          sync_error: message,
+                        }
+                      : state.lastCompletedInvoice,
+                };
+              });
+              get().showToast(
+                "error",
+                `Bill ${entry.client_offline_id} needs attention: ${message}`
+              );
+              continue;
+            }
+
+            const retryCount = (entry.retry_count ?? 0) + 1;
+            const backoffMs = Math.min(
+              30000,
+              3000 * Math.pow(2, Math.min(retryCount - 1, 4))
+            );
+            const nextRetryAt = Date.now() + backoffMs;
+            await offlineDb.updateOfflineInvoice(entry.client_offline_id, {
+              sync_status: "PENDING",
+              retry_count: retryCount,
+              last_error: message,
+              next_retry_at: nextRetryAt,
+            });
+            set((state) => ({
+              isOnline:
+                err instanceof ApiError && err.status >= 500 ? true : false,
+              offlineQueue: state.offlineQueue.map((q) =>
+                q.client_offline_id === entry.client_offline_id
+                  ? {
+                      ...q,
+                      sync_status: "PENDING",
+                      retry_count: retryCount,
+                      last_error: message,
+                      next_retry_at: nextRetryAt,
+                      preview_invoice: {
+                        ...q.preview_invoice,
+                        sync_status: "PENDING",
+                        sync_error: message,
+                      },
+                    }
+                  : q
+              ),
+              lastCompletedInvoice:
+                state.lastCompletedInvoice?.client_offline_id ===
+                entry.client_offline_id
+                  ? {
+                      ...state.lastCompletedInvoice,
+                      sync_status: "PENDING",
+                      sync_error: message,
+                    }
+                  : state.lastCompletedInvoice,
+            }));
+            break;
+          }
+        }
+      } finally {
+        set({ isSyncingQueue: false });
+      }
+
+      if (syncedCount > 0) {
+        void get().syncCatalogNow();
+      }
+    };
+
+    activeQueueSyncPromise = (async () => {
+      try {
+        await runSync();
+        while (rerunQueueRequested) {
+          rerunQueueRequested = false;
+          await runSync();
+        }
+      } finally {
+        activeQueueSyncPromise = null;
+        rerunQueueRequested = false;
+      }
+    })();
+
+    return activeQueueSyncPromise;
+  },
+
+  retryFailedInvoice: async (clientOfflineId) => {
+    await offlineDb.updateOfflineInvoice(clientOfflineId, {
+      sync_status: "PENDING",
+      last_error: undefined,
+      next_retry_at: 0,
+    });
+    set((state) => {
+      const nextQueue = state.offlineQueue.map((q) =>
+        q.client_offline_id === clientOfflineId
+          ? {
+              ...q,
+              sync_status: "PENDING" as const,
+              last_error: undefined,
+              next_retry_at: 0,
+              preview_invoice: {
+                ...q.preview_invoice,
+                sync_status: "PENDING" as const,
+                sync_error: undefined,
+              },
+            }
+          : q
+      );
+      const counts = countAllQueueItems(nextQueue, state.catalogQueue);
+      return {
+        offlineQueue: nextQueue,
+        offlineQueueCount: counts.total,
+        failedQueueCount: counts.failed,
+      };
+    });
+    await get().syncOfflineQueue(true);
+  },
+
+  discardFailedInvoice: async (clientOfflineId) => {
+    await offlineDb.removeOfflineInvoice(clientOfflineId);
+    set((state) => {
+      const nextQueue = state.offlineQueue.filter(
+        (q) => q.client_offline_id !== clientOfflineId
+      );
+      const counts = countAllQueueItems(nextQueue, state.catalogQueue);
+      return {
+        offlineQueue: nextQueue,
+        offlineQueueCount: counts.total,
+        failedQueueCount: counts.failed,
+      };
+    });
+    void get().syncCatalogNow();
   },
 
   scanCode: async (rawCode, options) => {
@@ -595,6 +1740,7 @@ export const usePosStore = create<PosState>((set, get) => ({
   completeCheckout: async (payments) => {
     const {
       cartItems,
+      catalogVariants,
       counterId,
       customerName,
       customerPhone,
@@ -603,8 +1749,39 @@ export const usePosStore = create<PosState>((set, get) => ({
       heldInvoiceId,
     } = get();
 
+    // Pre-validate stock and credit note inputs before queuing so invalid bills fail fast
+    const variantsById = new Map(catalogVariants.map((v) => [v.id, v]));
+    const requestedByVariant = new Map<number, number>();
+    for (const it of cartItems) {
+      requestedByVariant.set(
+        it.variant.id,
+        (requestedByVariant.get(it.variant.id) ?? 0) + it.quantity
+      );
+    }
+    for (const [vid, reqQty] of requestedByVariant.entries()) {
+      const variant =
+        variantsById.get(vid) ??
+        cartItems.find((c) => c.variant.id === vid)?.variant;
+      if (variant && variant.stock_qty < reqQty - 0.0001) {
+        throw new Error(
+          `Insufficient stock for ${variant.product_name} (${variant.sku}): available ${variant.stock_qty}, requested ${reqQty}.`
+        );
+      }
+    }
+    for (const p of payments) {
+      if (p.mode === "CREDIT_NOTE" && !(p.reference_number || "").trim()) {
+        throw new Error("Credit note barcode/code is required.");
+      }
+    }
+
+    const clientOfflineId = `POS-${Date.now()}-${Math.random()
+      .toString(36)
+      .slice(2, 7)
+      .toUpperCase()}`;
+
     const payload = {
       held_invoice_id: heldInvoiceId,
+      client_offline_id: clientOfflineId,
       counter_id: counterId,
       customer_name: customerName || "Walk-in Customer",
       customer_phone: customerPhone,
@@ -619,101 +1796,102 @@ export const usePosStore = create<PosState>((set, get) => ({
       payments,
     };
 
-    try {
-      const invoice = await posApi.checkout(payload);
-      set({
-        lastCompletedInvoice: invoice,
-        activeModal: "RECEIPT",
-        isOnline: true,
+    const summary = computeBillSummary(cartItems, billDiscountAmount);
+    const totalPaid = payments.reduce((s, p) => s + p.amount, 0);
+    const createdAtIso = new Date().toISOString();
+    const previewInvoice: InvoiceDTO = {
+      id: -Date.now(),
+      invoice_number: clientOfflineId,
+      counter_id: counterId,
+      customer_name: customerName || "Walk-in Customer",
+      customer_phone: customerPhone,
+      subtotal: summary.subtotal,
+      total_cgst: summary.totalCgst,
+      total_sgst: summary.totalSgst,
+      total_igst: summary.totalIgst,
+      discount_amount: summary.discountAmount,
+      round_off: summary.roundOff,
+      grand_total: summary.grandTotal,
+      status: "PAID",
+      is_interstate: isInterstate,
+      client_offline_id: clientOfflineId,
+      created_at: createdAtIso,
+      items: cartItems.map((it, idx) => ({
+        id: idx + 1,
+        variant: it.variant.id,
+        sku: it.variant.sku,
+        barcode: it.variant.barcode,
+        product_name: it.variant.product_name,
+        hsn_code: it.variant.hsn_code,
+        unit_type: it.variant.unit_type,
+        size: it.variant.size,
+        color: it.variant.color,
+        quantity: it.quantity,
+        unit_price: it.unitPrice,
+        discount_percent: it.discountPercent,
+        taxable_value: it.taxableValue,
+        cgst_rate: it.cgstRate,
+        cgst_amount: it.cgstAmount,
+        sgst_rate: it.sgstRate,
+        sgst_amount: it.sgstAmount,
+        igst_rate: it.igstRate,
+        igst_amount: it.igstAmount,
+        line_total: it.lineTotal,
+        returned_qty: 0,
+      })),
+      payments,
+      change_due: Math.max(
+        0,
+        Number((totalPaid - summary.grandTotal).toFixed(2))
+      ),
+      is_offline_queued: true,
+      sync_status: "PENDING",
+    };
+
+    const queued: OfflineQueuedInvoice = {
+      client_offline_id: clientOfflineId,
+      created_at: createdAtIso,
+      sync_status: "PENDING",
+      retry_count: 0,
+      next_retry_at: 0,
+      payload,
+      preview_invoice: previewInvoice,
+    };
+
+    // Write-ahead durability: persist to IndexedDB queue before updating UI
+    await offlineDb.enqueueOfflineInvoice(queued);
+
+    const stockDeltas = Array.from(requestedByVariant.entries()).map(
+      ([variantId, qty]) => ({ variantId, deltaQty: -qty })
+    );
+    await offlineDb.updateCachedVariantStocks(stockDeltas);
+
+    set((state) => {
+      const nextQueue = [...state.offlineQueue, queued];
+      const nextVariants = state.catalogVariants.map((v) => {
+        const deducted = requestedByVariant.get(v.id);
+        if (!deducted) return v;
+        return {
+          ...v,
+          stock_qty: Math.max(0, Number((v.stock_qty - deducted).toFixed(3))),
+        };
       });
-      get().clearCart();
-      void get().syncCatalogNow();
-      return invoice;
-    } catch (err) {
-      const isNetworkFailure =
-        err instanceof TypeError ||
-        (err instanceof Error && /failed to fetch|network/i.test(err.message));
-
-      if (!isNetworkFailure) {
-        throw err;
-      }
-
-      // Offline Queue Fallback
-      const clientOfflineId = `OFF-${Date.now()}-${Math.random()
-        .toString(36)
-        .slice(2, 7)
-        .toUpperCase()}`;
-      const summary = computeBillSummary(cartItems, billDiscountAmount);
-      const totalPaid = payments.reduce((s, p) => s + p.amount, 0);
-      const previewInvoice: InvoiceDTO = {
-        id: -Date.now(),
-        invoice_number: clientOfflineId,
-        counter_id: counterId,
-        customer_name: customerName || "Walk-in Customer",
-        customer_phone: customerPhone,
-        subtotal: summary.subtotal,
-        total_cgst: summary.totalCgst,
-        total_sgst: summary.totalSgst,
-        total_igst: summary.totalIgst,
-        discount_amount: summary.discountAmount,
-        round_off: summary.roundOff,
-        grand_total: summary.grandTotal,
-        status: "PAID",
-        is_interstate: isInterstate,
-        client_offline_id: clientOfflineId,
-        created_at: new Date().toISOString(),
-        items: cartItems.map((it, idx) => ({
-          id: idx + 1,
-          variant: it.variant.id,
-          sku: it.variant.sku,
-          barcode: it.variant.barcode,
-          product_name: it.variant.product_name,
-          hsn_code: it.variant.hsn_code,
-          unit_type: it.variant.unit_type,
-          size: it.variant.size,
-          color: it.variant.color,
-          quantity: it.quantity,
-          unit_price: it.unitPrice,
-          discount_percent: it.discountPercent,
-          taxable_value: it.taxableValue,
-          cgst_rate: it.cgstRate,
-          cgst_amount: it.cgstAmount,
-          sgst_rate: it.sgstRate,
-          sgst_amount: it.sgstAmount,
-          igst_rate: it.igstRate,
-          igst_amount: it.igstAmount,
-          line_total: it.lineTotal,
-          returned_qty: 0,
-        })),
-        payments,
-        change_due: Math.max(0, Number((totalPaid - summary.grandTotal).toFixed(2))),
-        is_offline_queued: true,
-      };
-
-      const queued: OfflineQueuedInvoice = {
-        client_offline_id: clientOfflineId,
-        created_at: new Date().toISOString(),
-        payload: {
-          ...payload,
-          client_offline_id: clientOfflineId,
-        },
-        preview_invoice: previewInvoice,
-      };
-      await offlineDb.enqueueOfflineInvoice(queued);
-      const allQueued = await offlineDb.getOfflineQueue();
-      set({
-        isOnline: false,
-        offlineQueueCount: allQueued.length,
+      const counts = countAllQueueItems(nextQueue, state.catalogQueue);
+      return {
+        catalogVariants: nextVariants,
+        offlineQueue: nextQueue,
+        offlineQueueCount: counts.total,
+        failedQueueCount: counts.failed,
         lastCompletedInvoice: previewInvoice,
         activeModal: "RECEIPT",
-      });
-      get().clearCart();
-      get().showToast(
-        "info",
-        `Server unreachable — invoice ${clientOfflineId} queued offline.`
-      );
-      return previewInvoice;
-    }
+      };
+    });
+
+    get().clearCart();
+
+    // Flush to MySQL immediately in background without blocking the UI
+    void get().syncOfflineQueue(true);
+    return previewInvoice;
   },
 
   setLastCompletedInvoice: (lastCompletedInvoice) =>
