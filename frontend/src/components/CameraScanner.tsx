@@ -5,13 +5,70 @@ import { Camera, ImagePlus, RefreshCw, Volume2, X } from "lucide-react";
 import { usePosStore } from "../store/usePosStore";
 import { playErrorBuzz, playSuccessBeep, unlockAudio } from "../utils/audioFeedback";
 
+let cameraOpChain: Promise<void> = Promise.resolve();
+
+function queueCameraOp<T>(fn: () => Promise<T>): Promise<T> {
+  const next = cameraOpChain.then(fn, fn);
+  cameraOpChain = next.then(
+    () => undefined,
+    () => undefined
+  );
+  return next;
+}
+
+async function acquireCameraStream(
+  facingMode: "environment" | "user",
+  selectedDeviceId: string
+): Promise<MediaStream> {
+  if (selectedDeviceId) {
+    try {
+      return await navigator.mediaDevices.getUserMedia({
+        video: { deviceId: { exact: selectedDeviceId } },
+        audio: false,
+      });
+    } catch {
+      return await navigator.mediaDevices.getUserMedia({
+        video: true,
+        audio: false,
+      });
+    }
+  }
+
+  try {
+    return await navigator.mediaDevices.getUserMedia({
+      video: {
+        facingMode: { ideal: facingMode },
+        width: { ideal: 1280 },
+        height: { ideal: 720 },
+      },
+      audio: false,
+    });
+  } catch {
+    try {
+      return await navigator.mediaDevices.getUserMedia({
+        video: { facingMode: { ideal: facingMode } },
+        audio: false,
+      });
+    } catch {
+      return await navigator.mediaDevices.getUserMedia({
+        video: true,
+        audio: false,
+      });
+    }
+  }
+}
+
 export const CameraScanner: React.FC = () => {
   const { setActiveModal, scanCode, showToast } = usePosStore();
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const controlsRef = useRef<IScannerControls | null>(null);
+  const streamRef = useRef<MediaStream | null>(null);
+  const scanCodeRef = useRef(scanCode);
+  scanCodeRef.current = scanCode;
   const lastScanRef = useRef<{ code: string; at: number }>({ code: "", at: 0 });
   const [error, setError] = useState<string | null>(null);
+  const [videoReady, setVideoReady] = useState(false);
   const [lastDetected, setLastDetected] = useState<string | null>(null);
   const [facingMode, setFacingMode] = useState<"environment" | "user">(
     "environment"
@@ -25,12 +82,43 @@ export const CameraScanner: React.FC = () => {
 
   useEffect(() => {
     let cancelled = false;
+    let ownedStream: MediaStream | null = null;
+    let ownedControls: IScannerControls | null = null;
     const reader = new BrowserMultiFormatReader();
+
+    const stopOwnedSession = () => {
+      if (ownedControls) {
+        try {
+          ownedControls.stop();
+        } catch {
+          // ignore
+        }
+        if (controlsRef.current === ownedControls) {
+          controlsRef.current = null;
+        }
+        ownedControls = null;
+      }
+      if (ownedStream) {
+        for (const track of ownedStream.getTracks()) {
+          try {
+            track.stop();
+          } catch {
+            // ignore
+          }
+        }
+        if (videoRef.current && videoRef.current.srcObject === ownedStream) {
+          videoRef.current.srcObject = null;
+        }
+        if (streamRef.current === ownedStream) {
+          streamRef.current = null;
+        }
+        ownedStream = null;
+      }
+    };
 
     async function startCamera() {
       setError(null);
-      controlsRef.current?.stop();
-      controlsRef.current = null;
+      setVideoReady(false);
 
       if (
         typeof window !== "undefined" &&
@@ -43,19 +131,55 @@ export const CameraScanner: React.FC = () => {
       }
 
       try {
-        if (!videoRef.current) return;
+        // Serialize camera acquisition so StrictMode unmount finishes releasing the stream before re-mount
+        const stream = await queueCameraOp(async () => {
+          if (cancelled) return null;
+          if (controlsRef.current) {
+            controlsRef.current.stop();
+            controlsRef.current = null;
+          }
+          if (streamRef.current) {
+            streamRef.current.getTracks().forEach((t) => t.stop());
+            streamRef.current = null;
+          }
+          const acquired = await acquireCameraStream(
+            facingMode,
+            selectedDeviceId
+          );
+          if (cancelled) {
+            acquired.getTracks().forEach((t) => t.stop());
+            return null;
+          }
+          return acquired;
+        });
 
-        const videoConstraints: MediaTrackConstraints = selectedDeviceId
-          ? { deviceId: { exact: selectedDeviceId } }
-          : {
-              facingMode: { ideal: facingMode },
-              width: { ideal: 1280 },
-              height: { ideal: 720 },
-            };
+        if (!stream) return;
+        if (cancelled || !videoRef.current) {
+          stream.getTracks().forEach((t) => t.stop());
+          return;
+        }
 
-        const controls = await reader.decodeFromConstraints(
-          { video: videoConstraints, audio: false },
-          videoRef.current,
+        ownedStream = stream;
+        streamRef.current = stream;
+
+        const videoEl = videoRef.current;
+        videoEl.srcObject = stream;
+        videoEl.muted = true;
+        videoEl.playsInline = true;
+        try {
+          await videoEl.play();
+        } catch {
+          // autoPlay / playsInline fallback handled once metadata arrives
+        }
+
+        if (cancelled) {
+          stopOwnedSession();
+          return;
+        }
+
+        const controls = await reader.decodeFromStream(
+          stream,
+          videoEl,
           (result) => {
             if (!result) return;
             const code = result.getText().trim();
@@ -68,15 +192,20 @@ export const CameraScanner: React.FC = () => {
             }
             lastScanRef.current = { code, at: now };
             setLastDetected(code);
-            void scanCode(code, { loud: true });
+            void scanCodeRef.current(code, { loud: true });
           }
         );
 
         if (cancelled) {
           controls.stop();
+          stopOwnedSession();
           return;
         }
+        ownedControls = controls;
         controlsRef.current = controls;
+        if (videoEl.readyState >= 2 && videoEl.videoWidth > 0) {
+          setVideoReady(true);
+        }
 
         try {
           const available =
@@ -88,6 +217,7 @@ export const CameraScanner: React.FC = () => {
           // ignore device enumeration errors
         }
       } catch (err) {
+        stopOwnedSession();
         if (!cancelled) {
           setError(
             err instanceof Error
@@ -102,9 +232,9 @@ export const CameraScanner: React.FC = () => {
 
     return () => {
       cancelled = true;
-      controlsRef.current?.stop();
+      stopOwnedSession();
     };
-  }, [facingMode, selectedDeviceId, scanCode]);
+  }, [facingMode, selectedDeviceId]);
 
   const handleFlipCamera = () => {
     unlockAudio();
@@ -217,10 +347,18 @@ export const CameraScanner: React.FC = () => {
             <div className="relative">
               <video
                 ref={videoRef}
-                className="aspect-video max-h-52 w-full object-cover lg:max-h-none"
+                autoPlay
                 muted
                 playsInline
+                onLoadedData={() => setVideoReady(true)}
+                onPlaying={() => setVideoReady(true)}
+                className="aspect-video max-h-52 w-full object-cover lg:max-h-none"
               />
+              {!videoReady && (
+                <div className="pointer-events-none absolute inset-0 flex items-center justify-center bg-slate-950/70 text-xs font-medium text-slate-200">
+                  Starting camera...
+                </div>
+              )}
               <div className="pointer-events-none absolute inset-0 flex items-center justify-center">
                 <div className="h-20 w-48 rounded-lg border-2 border-amber-400/90 shadow-[0_0_0_9999px_rgba(0,0,0,0.3)]" />
               </div>
